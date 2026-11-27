@@ -99,7 +99,7 @@ Bearer 认证通过、Origin 合法且房间开放时，签发 32 随机字节�
 }
 ```
 
-目标 RoomStats 将包含以上字段，session_id 与 like_count 指向同一场次，旧场统计不并入新场。该接口和在线数目前均未实现，因此示例中的字段不是当前响应。点赞能力已由已实现的 `likes-state`、榜单接口和 WebSocket 状态提供；投影不可用时不能把缺失计数当作零。
+目标 RoomStats 将包含以上字段，session_id 与 like_count 指向同一场次，旧场统计不并入新场。online_count 按房间内有效账号去重，同账号同时只属于一个房间，具体边界见[领域模型](domain-model.md#在线连接及成员记录)；实际 WebSocket 连接数单独用于资源保护。该接口和在线数目前均未实现，因此示例中的字段不是当前响应。点赞能力已由已实现的 `likes-state`、榜单接口和 WebSocket 状态提供；投影不可用时不能把缺失计数当作零。
 
 ## 分页
 
