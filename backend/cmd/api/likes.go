@@ -21,6 +21,7 @@ func startLikes(parent context.Context, db *gorm.DB, manager *realtime.Manager, 
 		return nil, err
 	}
 	if !cfg.Enabled {
+		// 点赞关闭时返回空清理回调，供主入口统一执行退出流程。
 		return func() {}, nil
 	}
 	producer, err := likes.NewProducer(cfg.Brokers)
@@ -39,9 +40,13 @@ func startLikes(parent context.Context, db *gorm.DB, manager *realtime.Manager, 
 	ctx, stop := context.WithCancel(parent)
 	var wait sync.WaitGroup
 	wait.Add(3)
+	// 榜单合并推送在独立循环运行，退出时归还后台等待计数。
 	go func() { defer wait.Done(); manager.RunLeaderboard(ctx) }()
+	// 总数合并推送在独立循环运行，退出时归还后台等待计数。
 	go func() { defer wait.Done(); manager.RunLikeUpdates(ctx) }()
+	// 检查、恢复和实时消费由该后台循环串行管理。
 	go func() { defer wait.Done(); runRealtimeConsumer(ctx, cfg, recovery, producer, manager, logger) }()
+	// 主入口退出时先停止并等待点赞任务，随后关闭生产者和 Redis。
 	return func() {
 		stop()
 		wait.Wait()
@@ -108,7 +113,9 @@ func consumeWhileHealthy(ctx context.Context, consumer *likes.ConsumerGroup, ini
 	consuming, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan error, 1)
+	// 单独运行消费循环，让外层同时检测 Redis 换代和生产者故障。
 	go func() {
+		// 消费者逐条调用该回调，完成初始化、投影及内存快照同步。
 		result <- consumer.Run(consuming, func(recordCtx context.Context, record likes.ConsumedLike) error {
 			return processLike(recordCtx, record, initializer, projection, manager)
 		})

@@ -56,6 +56,7 @@ func LoadLikes() (Likes, error) {
 	return cfg, nil
 }
 
+// consumerCount 读取指定消费组的成员数，校验它是否在当前 16 个分区的预算内。
 func consumerCount(key string) (int, error) {
 	value, configured := os.LookupEnv(key)
 	if !configured {

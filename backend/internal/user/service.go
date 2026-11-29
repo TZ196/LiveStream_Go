@@ -19,21 +19,29 @@ var (
 	usernamePattern       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{2,31}$`)
 )
 
+// Service 处理账号注册、登录与当前用户查询，共享密码计算名额。
 type Service struct {
 	repository *Repository
 	passwords  chan struct{}
 	dummyHash  string
 }
 
-func NewService(repository *Repository) (*Service, error) {
+// NewService 按配置建立密码计算名额，并预先生成未知账号校验使用的哈希。
+func NewService(repository *Repository, passwordConcurrency int) (*Service, error) {
+	if passwordConcurrency < 1 {
+		return nil, errors.New("密码计算并发数必须是正整数")
+	}
+	service := &Service{repository: repository, passwords: make(chan struct{}, passwordConcurrency)}
 	// 不存在的账号也做一次正常密码计算，减少通过响应速度判断账号的差异。
-	dummyHash, err := hashPassword("livestream-dummy-login")
+	dummyHash, err := service.hashPassword(context.Background(), "livestream-dummy-login")
 	if err != nil {
 		return nil, err
 	}
-	return &Service{repository: repository, passwords: make(chan struct{}, 4), dummyHash: dummyHash}, nil
+	service.dummyHash = dummyHash
+	return service, nil
 }
 
+// normalizeUsername 去除两端普通空格，校验 ASCII 格式后统一转换成小写。
 func normalizeUsername(username string) (string, error) {
 	username = strings.Trim(username, " ")
 	// 先限制 ASCII，再转小写，避免 Unicode 大小写转换扩大合法字符范围。
@@ -43,6 +51,7 @@ func normalizeUsername(username string) (string, error) {
 	return strings.ToLower(username), nil
 }
 
+// validatePassword 校验密码的 UTF-8 编码、字符数与字节数，保留输入中的空格。
 func validatePassword(password string) error {
 	length := utf8.RuneCountInString(password)
 	if !utf8.ValidString(password) || length < 12 || length > 128 || len(password) > 512 {
@@ -64,6 +73,7 @@ func (s *Service) acquirePasswordSlot(ctx context.Context) error {
 	}
 }
 
+// Register 校验账号输入并派生密码，计算名额释放后再保存新用户。
 func (s *Service) Register(ctx context.Context, username, password string) (User, error) {
 	name, err := normalizeUsername(username)
 	if err != nil {
@@ -72,11 +82,7 @@ func (s *Service) Register(ctx context.Context, username, password string) (User
 	if err = validatePassword(password); err != nil {
 		return User{}, err
 	}
-	if err = s.acquirePasswordSlot(ctx); err != nil {
-		return User{}, err
-	}
-	defer func() { <-s.passwords }()
-	encoded, err := hashPassword(password)
+	encoded, err := s.hashPassword(ctx, password)
 	if err != nil {
 		return User{}, err
 	}
@@ -94,15 +100,12 @@ func (s *Service) Register(ctx context.Context, username, password string) (User
 	return account, nil
 }
 
+// Login 查询账号后用受限的密码计算核对输入，验证成功才返回用户记录。
 func (s *Service) Login(ctx context.Context, username, password string) (User, error) {
 	name, err := normalizeUsername(username)
 	if err != nil || validatePassword(password) != nil {
 		return User{}, ErrInvalidCredentials
 	}
-	if err = s.acquirePasswordSlot(ctx); err != nil {
-		return User{}, err
-	}
-	defer func() { <-s.passwords }()
 	account, err := s.repository.FindByUsername(ctx, name)
 	missing := errors.Is(err, ErrNotFound)
 	if err != nil && !missing {
@@ -112,7 +115,7 @@ func (s *Service) Login(ctx context.Context, username, password string) (User, e
 	if missing {
 		encoded = s.dummyHash
 	}
-	matched, err := verifyPassword(password, encoded)
+	matched, err := s.verifyPassword(ctx, password, encoded)
 	if err != nil {
 		return User{}, err
 	}
@@ -125,6 +128,7 @@ func (s *Service) Login(ctx context.Context, username, password string) (User, e
 	return account, nil
 }
 
+// Current 查询当前用户资料，统一处理账号不存在和数据库依赖失败。
 func (s *Service) Current(ctx context.Context, id uint64) (User, error) {
 	account, err := s.repository.FindByID(ctx, id)
 	if errors.Is(err, ErrNotFound) {

@@ -29,10 +29,12 @@ type Recovery struct {
 	fallback string
 }
 
+// NewRecovery 组装 MySQL、Redis 与 Kafka，供点赞投影核验和完整重建使用。
 func NewRecovery(db *gorm.DB, client *redis.Client, brokers []string, fallback string) *Recovery {
 	return &Recovery{db: db, client: client, brokers: brokers, fallback: fallback}
 }
 
+// redisRunID 读取 Redis 当前运行编号，用于识别重启后恢复出的旧数据。
 func redisRunID(ctx context.Context, client *redis.Client) (string, error) {
 	info, err := client.Info(ctx, "server").Result()
 	if err != nil {
@@ -167,6 +169,7 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	}
 	complete := false
 	activationStarted := false
+	// 启用切换前失败时只清理本次临时版本，已经开始切换则保留可核对的数据。
 	defer func() {
 		if !complete && !activationStarted {
 			// 只清理本次创建且未启用的随机前缀，原投影始终保留。
@@ -192,6 +195,7 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 		}
 	}()
 	initializer := NewProjectionInitializer(recovery.db, projection)
+	// 在同一个可重复读快照内校验明细、枚举场次并构建新投影。
 	err = recovery.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		snapshot := NewPersistenceRepository(tx)
 		if err := snapshot.validateCheckpoints(ctx, realtime.topicID, barrier, true); err != nil {
@@ -290,6 +294,7 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	return projection, initializer, nil
 }
 
+// waitForWorker 等待持久化组提交与数据库检查点共同覆盖稳定边界，并检查日志缺口。
 func (recovery *Recovery) waitForWorker(ctx context.Context, worker *Consumer, barrier map[int32]int64) error {
 	persistence := NewPersistenceRepository(recovery.db)
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -338,6 +343,7 @@ func (recovery *Recovery) waitForWorker(ctx context.Context, worker *Consumer, b
 	}
 }
 
+// buildSession 为一个场次重建总数、个人累计和前百榜，完成后核验完整性。
 func (recovery *Recovery) buildSession(ctx context.Context, snapshot *PersistenceRepository, projection *ProjectionRepository, session projectionSession) error {
 	key := projection.sessionKey(strconv.FormatUint(session.SessionID, 10))
 	var after uint64
@@ -400,4 +406,5 @@ func (repository *ProjectionRepository) CheckInstance(ctx context.Context) error
 	return nil
 }
 
+// Epoch 返回该仓库绑定的点赞投影版本。
 func (repository *ProjectionRepository) Epoch() string { return repository.epoch }

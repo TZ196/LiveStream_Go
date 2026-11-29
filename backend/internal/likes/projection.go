@@ -92,6 +92,7 @@ check_instance(ARGV[1])
 return redis.call('HMGET', KEYS[1], 'room_id', 'likes', 'revision', 'initialized')
 `)
 
+// ReadSession 读取指定场次的实时总数与版本，检查房间归属和初始化状态。
 func (repository *ProjectionRepository) ReadSession(ctx context.Context, roomID, sessionID string) (ProjectedLike, error) {
 	key := "ls:v1:projection:" + repository.epoch + ":session:" + sessionID
 	values, err := readSessionScript.Run(ctx, repository.client, []string{key}, repository.runID).Slice()
@@ -123,11 +124,13 @@ var readBoardLua string
 
 var readBoardScript = redis.NewScript(leaderboardLua + readBoardLua)
 
+// RankedUser 保存 Redis 榜单返回的用户编号与精确十进制累计数。
 type RankedUser struct {
 	UserID string
 	Count  string
 }
 
+// BoardSnapshot 保存场次总数、公开前百及当前用户累计对应的榜单版本快照。
 type BoardSnapshot struct {
 	Revision      string
 	LikesRevision string
@@ -135,6 +138,7 @@ type BoardSnapshot struct {
 	Top           []RankedUser
 }
 
+// sessionKey 生成当前投影版本下指定直播场次的 Redis 主键。
 func (repository *ProjectionRepository) sessionKey(sessionID string) string {
 	return "ls:v1:projection:" + repository.epoch + ":session:" + sessionID
 }

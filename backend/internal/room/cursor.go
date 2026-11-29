@@ -11,12 +11,14 @@ import (
 
 var ErrInvalidCursor = errors.New("分页游标无效或与当前筛选条件不匹配")
 
+// listCursor 保存房间分页边界以及生成该游标时的状态和房主筛选条件。
 type listCursor struct {
 	BeforeID string `json:"before_id"`
 	Status   string `json:"status"`
 	OwnerID  string `json:"owner_id"`
 }
 
+// encodeCursor 将最后一个房间编号和当前筛选条件编码为下一页游标。
 func encodeCursor(id uint64, options ListOptions) (string, error) {
 	cursor := listCursor{
 		BeforeID: strconv.FormatUint(id, 10),
@@ -30,6 +32,7 @@ func encodeCursor(id uint64, options ListOptions) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
+// decodeCursor 解码并核对游标绑定的筛选条件，返回下一次查询的编号边界。
 func decodeCursor(options ListOptions) (uint64, error) {
 	if options.Cursor == "" {
 		return 0, nil

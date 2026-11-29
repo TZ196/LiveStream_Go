@@ -84,9 +84,11 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	var cause error
 	for _, member := range group.members {
 		wg.Add(1)
+		// 各成员并行处理自己的分区，任一错误通过共享取消信号停止同组拉取。
 		go func() {
 			defer wg.Done()
 			if err := member.Run(groupCtx, process); err != nil {
+				// 同组并发错误只登记首个原因，避免重复写入退出结果。
 				first.Do(func() {
 					cause = err
 					cancel()

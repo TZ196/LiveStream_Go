@@ -14,8 +14,10 @@ type userV1 struct {
 	CreatedAt    time.Time `gorm:"type:datetime(3);not null;default:CURRENT_TIMESTAMP(3);autoCreateTime:false"`
 }
 
+// TableName 指定 V1 账号快照模型使用 users 表。
 func (userV1) TableName() string { return "users" }
 
+// createUsersV1 按固定 V1 模型建立账号表及当时约定的唯一索引和约束。
 func createUsersV1(db *gorm.DB) error {
 	withOptions := db.Set("gorm:table_options", tableOptions)
 	return withOptions.Migrator().CreateTable(&userV1{})

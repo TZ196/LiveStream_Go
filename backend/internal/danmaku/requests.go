@@ -19,6 +19,8 @@ type RequestStore struct {
 	generation string
 	cutoff     int64
 }
+
+// requestState 保存请求指纹、处理状态、冻结事件与已确定的审核结果。
 type requestState struct{ Hash, Status, Event, Category, Version string }
 
 const identityKey = "danmaku:requests:identity"
@@ -28,8 +30,11 @@ var updateIdentityLua string
 
 var updateIdentity = redis.NewScript(updateIdentityLua)
 
+// NewRequestStore 使用 Redis 客户端创建弹幕请求登记与执行权仓库。
 func NewRequestStore(client *redis.Client) *RequestStore { return &RequestStore{client: client} }
-func requestKey(user, request string) string             { return "danmaku:request:" + user + ":" + request }
+
+// requestKey 生成按用户和原始请求编号唯一定位的登记键。
+func requestKey(user, request string) string { return "danmaku:request:" + user + ":" + request }
 
 // 额度按用户和房间隔离；同房间的多个页面以及重新开播仍共享这个十秒窗口。
 func rateKey(user, room string) string { return "danmaku:rate:" + user + ":" + room }
@@ -82,12 +87,15 @@ func (store *RequestStore) Check(ctx context.Context, historical bool) error {
 	store.generation, store.cutoff = raw, cutoff
 	return nil
 }
+
+// NewAllowed 根据已确认的账本代次和保护时间判断是否接受新请求。
 func (store *RequestStore) NewAllowed() bool {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	return store.generation != "" && time.Now().UnixMilli() > store.cutoff
 }
 
+// Lookup 读取原请求状态，供重复发送优先复用已有结果。
 func (store *RequestStore) Lookup(ctx context.Context, user, request string) (requestState, error) {
 	data, err := store.client.HGetAll(ctx, requestKey(user, request)).Result()
 	if err != nil {
@@ -101,6 +109,7 @@ var beginRequestLua string
 
 var beginRequest = redis.NewScript(beginRequestLua)
 
+// Begin 原子核对请求身份、登记用户房间限频额度并申请短期执行权。
 func (store *RequestStore) Begin(ctx context.Context, event Event, token string) ([]string, error) {
 	store.mu.RLock()
 	generation := store.generation
@@ -114,6 +123,7 @@ var changeRequestLua string
 
 var changeRequest = redis.NewScript(changeRequestLua)
 
+// Change 核对指纹与执行者令牌后冻结事件、记录裁决或释放执行权。
 func (store *RequestStore) Change(ctx context.Context, event Event, token, action, value, version string) error {
 	changed, err := changeRequest.Run(ctx, store.client, []string{requestKey(event.UserID, event.RequestID)}, event.RequestHash, token, action, value, version).Int()
 	if err != nil {
@@ -125,6 +135,7 @@ func (store *RequestStore) Change(ctx context.Context, event Event, token, actio
 	return nil
 }
 
+// Uncertain 判断请求时间是否落在账本恢复保护范围内，避免旧请求被重复登记。
 func (store *RequestStore) Uncertain(timestamp int64) bool {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -165,6 +176,7 @@ var markRealtimeLua string
 
 var markRealtime = redis.NewScript(markRealtimeLua)
 
+// MarkRealtime 在 Redis 中推进弹幕实时组已完成处理的分区下一条位置。
 func (store *RequestStore) MarkRealtime(ctx context.Context, record Record) error {
 	return markRealtime.Run(ctx, store.client, []string{"danmaku:realtime:" + record.TopicID}, strconv.Itoa(int(record.Partition)), strconv.FormatInt(record.NextOffset, 10)).Err()
 }

@@ -17,8 +17,10 @@ type roomV3 struct {
 	Owner     userV1     `gorm:"foreignKey:OwnerID;references:ID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
 }
 
+// TableName 指定 V3 房间快照模型使用 live_rooms 表。
 func (roomV3) TableName() string { return "live_rooms" }
 
+// createLiveRoomsV3 按固定 V3 模型建立房间表、房主外键和查询索引。
 func createLiveRoomsV3(db *gorm.DB) error {
 	withOptions := db.Set("gorm:table_options", tableOptions)
 	return withOptions.Migrator().CreateTable(&roomV3{})

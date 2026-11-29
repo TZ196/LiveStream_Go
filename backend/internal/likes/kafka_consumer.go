@@ -86,6 +86,7 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 			return fmt.Errorf("Kafka 拉取失败: %v", errs)
 		}
 		var processingErr error
+		// 逐条解码、处理并同步提交位置，任一步失败都保留后续记录待重放。
 		fetches.EachRecord(func(record *kgo.Record) {
 			if processingErr != nil {
 				return
@@ -196,6 +197,7 @@ func (consumer *Consumer) logOffsets(ctx context.Context, timestamp int64) (map[
 	return offsets, nil
 }
 
+// requireInactive 检查当前消费组已无活跃成员，供恢复期间安全对齐位移。
 func (consumer *Consumer) requireInactive(ctx context.Context) error {
 	request := kmsg.NewPtrDescribeGroupsRequest()
 	request.Groups = []string{consumer.group}
@@ -231,6 +233,7 @@ func (consumer *Consumer) resetOffsets(ctx context.Context, offsets map[int32]in
 	}
 }
 
+// resetOffsetsOnce 向已退出的消费组提交完整恢复位置，并读回确认实际生效值。
 func (consumer *Consumer) resetOffsetsOnce(ctx context.Context, offsets map[int32]int64) error {
 	if err := consumer.requireInactive(ctx); err != nil {
 		return err

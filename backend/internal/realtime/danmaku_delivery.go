@@ -9,6 +9,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/danmaku"
 )
 
+// danmakuDelivery 保存待分发记录、处理期限及返回给实时消费者的完成结果。
 type danmakuDelivery struct {
 	record danmaku.Record
 	ctx    context.Context
@@ -66,6 +67,7 @@ func (manager *Manager) dispatchDanmaku(view *audience) {
 	}
 }
 
+// fanoutDanmaku 核对近期重复事件，编码一次后向本场有效连接的队列逐个投递。
 func (manager *Manager) fanoutDanmaku(view *audience, item danmakuDelivery) error {
 	if err := item.ctx.Err(); err != nil {
 		return err

@@ -91,6 +91,7 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 			return fmt.Errorf("Kafka 拉取失败: %v", errs)
 		}
 		var processingErr error
+		// 对本次拉取到的记录顺序处理，成功或可靠隔离后才提交位置。
 		fetches.EachRecord(func(record *kgo.Record) {
 			if processingErr != nil {
 				return
@@ -166,6 +167,7 @@ func (consumer *Consumer) processRecord(ctx context.Context, raw *kgo.Record, pr
 	return errors.New("弹幕记录未完成处理")
 }
 
+// observeFailure 按当前消费组累计重试、隔离或依赖失败的指标。
 func (consumer *Consumer) observeFailure(result string) {
 	if consumer.metrics != nil {
 		consumer.metrics.Failures.WithLabelValues(consumer.group, result).Inc()
@@ -338,9 +340,11 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	var cause error
 	for _, member := range group.members {
 		wg.Add(1)
+		// 每个成员独立消费所分配的分区，首个失败会取消整组的新拉取。
 		go func() {
 			defer wg.Done()
 			if err := member.Run(groupCtx, process, quarantine); err != nil {
+				// 并发失败只保留第一个原因，统一触发同组取消。
 				first.Do(func() {
 					cause = err
 					cancel()
@@ -385,6 +389,7 @@ func (group *ConsumerGroup) RunObserved(ctx context.Context, process func(contex
 	done := make(chan struct{})
 	name := group.members[0].group
 	metrics.Consumer.WithLabelValues(name).Set(1)
+	// 后台采样消费进度与积压，主消费结束后通过取消信号收尾。
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(2 * time.Second)

@@ -22,12 +22,14 @@ func startWorkerMetrics(metrics *danmaku.Metrics) func() {
 	hertz := server.New(server.WithHostPorts(address), server.WithTransport(standard.NewTransporter), server.WithReadTimeout(3*time.Second), server.WithWriteTimeout(3*time.Second))
 	hertz.GET("/metrics", adaptor.HertzHandler(promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{})))
 	done := make(chan struct{})
+	// 指标 HTTP 服务在后台监听，结束时关闭信号供退出流程等待收尾。
 	go func() {
 		defer close(done)
 		if err := hertz.Run(); err != nil {
 			slog.Warn("worker_metrics_stopped", "error", err)
 		}
 	}()
+	// Worker 退出时以有限期限关闭指标服务，并等待监听协程结束。
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

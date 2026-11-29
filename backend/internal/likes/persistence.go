@@ -30,6 +30,7 @@ func (repository *PersistenceRepository) PersistLike(ctx context.Context, record
 		return errors.New("缺少 Kafka topic 身份")
 	}
 	event := record.Event
+	// 幂等收件记录、点赞明细和分区检查点在一个事务内提交。
 	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		sql := `INSERT INTO consumer_inbox (event_id, request_id, request_hash, event_type, user_id, room_id, session_id, event_time, event_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		result := tx.Exec(sql, event.EventID, event.RequestID, event.RequestHash, event.EventType, event.UserID, event.RoomID, event.SessionID, time.UnixMilli(event.Timestamp).UTC(), string(record.RawJSON))
@@ -38,6 +39,7 @@ func (repository *PersistenceRepository) PersistLike(ctx context.Context, record
 			if !errors.As(result.Error, &mysqlErr) || mysqlErr.Number != 1062 {
 				return result.Error
 			}
+			// existing 接收已保存事件的身份字段，确认唯一键冲突是否为同内容重放。
 			var existing struct {
 				EventID     string
 				RequestID   string
@@ -70,7 +72,9 @@ func (repository *PersistenceRepository) ValidatePersistenceStartup(ctx context.
 	return repository.validateCheckpoints(ctx, topicID, committed, false)
 }
 
+// validateCheckpoints 按 Topic 身份和分区核对数据库检查点与 Kafka 已提交位置。
 func (repository *PersistenceRepository) validateCheckpoints(ctx context.Context, topicID string, committed map[int32]int64, atLogEnd bool) error {
+	// rows 接收数据库保存的 Topic 身份和各分区处理位置。
 	var rows []struct {
 		TopicID     string
 		PartitionID int32
@@ -107,12 +111,14 @@ func (repository *PersistenceRepository) validateCheckpoints(ctx context.Context
 	return nil
 }
 
+// projectionState 映射当前生效的点赞投影版本及其对应的 Topic 身份。
 type projectionState struct {
 	ID      uint8 `gorm:"primaryKey"`
 	Epoch   string
 	TopicID string
 }
 
+// TableName 指定生效投影记录使用 projection_state 表。
 func (projectionState) TableName() string { return "projection_state" }
 
 // ProjectionEpoch 首次兼容现有配置，以后以数据库中成功启用的代次为准。
@@ -131,6 +137,7 @@ func (repository *PersistenceRepository) ProjectionEpoch(ctx context.Context, fa
 	return state.Epoch, nil
 }
 
+// saveProjectionEpoch 按预期旧版本条件更新生效投影，防止覆盖其他恢复操作的结果。
 func (repository *PersistenceRepository) saveProjectionEpoch(ctx context.Context, previous, next, topicID string) error {
 	result := repository.db.WithContext(ctx).Model(&projectionState{}).
 		Where("id = 1 AND epoch = ? AND topic_id = ?", previous, topicID).Update("epoch", next)
@@ -143,7 +150,9 @@ func (repository *PersistenceRepository) saveProjectionEpoch(ctx context.Context
 	return nil
 }
 
+// checkpoints 读取指定 Topic 下点赞持久化组逐分区的数据库处理位置。
 func (repository *PersistenceRepository) checkpoints(ctx context.Context, topicID string) (map[int32]int64, error) {
+	// rows 读取指定 Topic 的分区检查点，转换成按分区索引的恢复依据。
 	var rows []struct {
 		TopicID     string
 		PartitionID int32
@@ -185,6 +194,7 @@ func (repository *PersistenceRepository) validateRecoveryHistory(ctx context.Con
 	return nil
 }
 
+// recoveryEvent 汇合已保存的冻结事件、业务明细与点击数，供重建逐项验证。
 type recoveryEvent struct {
 	EventID     string
 	RequestID   string
@@ -231,11 +241,13 @@ func (repository *PersistenceRepository) recoverySessions(ctx context.Context, a
 	return sessions, err
 }
 
+// recoveryCount 保存一个场次中某个用户的持久化累计点击数。
 type recoveryCount struct {
 	UserID uint64
 	Clicks int64
 }
 
+// recoveryCounts 按用户编号分批汇总指定场次的点击数，供完整投影重建。
 func (repository *PersistenceRepository) recoveryCounts(ctx context.Context, sessionID, after uint64) ([]recoveryCount, error) {
 	var counts []recoveryCount
 	err := repository.db.WithContext(ctx).Table("interaction_events").Select("user_id,SUM(click_count) AS clicks").

@@ -17,6 +17,7 @@ var (
 	ErrUnavailable     = errors.New("数据库暂不可用")
 )
 
+// ListOptions 保存房间列表的状态、房主筛选、页大小与分页游标。
 type ListOptions struct {
 	Status  string
 	OwnerID uint64
@@ -24,12 +25,15 @@ type ListOptions struct {
 	Cursor  string
 }
 
+// Service 校验房间业务输入和操作权限，将持久化工作交给仓库。
 type Service struct {
 	repository *Repository
 }
 
+// NewService 使用已有房间仓库创建业务服务。
 func NewService(repository *Repository) *Service { return &Service{repository: repository} }
 
+// Create 校验并整理房间标题，为指定房主创建房间及首场直播。
 func (s *Service) Create(ctx context.Context, ownerID uint64, title string) (Room, error) {
 	title = strings.TrimSpace(title)
 	length := utf8.RuneCountInString(title)
@@ -48,6 +52,7 @@ func (s *Service) Create(ctx context.Context, ownerID uint64, title string) (Roo
 	return room, nil
 }
 
+// Get 按编号读取房间，并统一转换数据库依赖错误。
 func (s *Service) Get(ctx context.Context, id uint64) (Room, error) {
 	room, err := s.repository.FindByID(ctx, id)
 	if errors.Is(err, ErrNotFound) {
@@ -59,6 +64,7 @@ func (s *Service) Get(ctx context.Context, id uint64) (Room, error) {
 	return room, nil
 }
 
+// List 核对筛选和游标，读取房间列表并生成后续分页边界。
 func (s *Service) List(ctx context.Context, options ListOptions) ([]Room, *string, error) {
 	if (options.Status != Open && options.Status != Closed) || options.Limit < 1 || options.Limit > 100 {
 		return nil, nil, ErrInvalidList
@@ -82,6 +88,7 @@ func (s *Service) List(ctx context.Context, options ListOptions) ([]Room, *strin
 	return rooms, &next, nil
 }
 
+// Close 验证调用者是房主，将房间和当前场次设为关闭。
 func (s *Service) Close(ctx context.Context, id, userID uint64) (Room, error) {
 	room, err := s.Get(ctx, id)
 	if err != nil {
@@ -97,6 +104,7 @@ func (s *Service) Close(ctx context.Context, id, userID uint64) (Room, error) {
 	return room, nil
 }
 
+// Reopen 验证房主身份并重新开放房间，为新一轮直播建立场次。
 func (s *Service) Reopen(ctx context.Context, id, userID uint64) (Room, error) {
 	room, err := s.Get(ctx, id)
 	if err != nil {

@@ -19,6 +19,7 @@ type schemaMigration struct {
 	AppliedAt time.Time `gorm:"type:datetime(3);not null;default:CURRENT_TIMESTAMP(3)"`
 }
 
+// TableName 指定迁移成功记录使用 schema_migrations 表。
 func (schemaMigration) TableName() string { return "schema_migrations" }
 
 // Run 在固定数据库连接上持有命名锁，防止两个迁移命令同时修改同一数据库。
@@ -57,6 +58,7 @@ func Run(ctx context.Context, db *gorm.DB, logger *slog.Logger) error {
 	})
 }
 
+// applyPending 从当前成功版本逐项执行待迁移操作，单项成功后记录版本。
 func applyPending(db *gorm.DB, logger *slog.Logger) error {
 	migrator := db.Migrator()
 	if !migrator.HasTable(&schemaMigration{}) {

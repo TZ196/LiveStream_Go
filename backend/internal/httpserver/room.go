@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 )
 
+// roomResponse 定义房间对外返回的归属、状态、场次和时间信息。
 type roomResponse struct {
 	ID        string  `json:"id"`
 	OwnerID   string  `json:"owner_id"`
@@ -25,6 +26,7 @@ type roomResponse struct {
 	ClosedAt  *string `json:"closed_at"`
 }
 
+// publicRoom 把房间数据库记录中的编号与时间转换成接口约定的格式。
 func publicRoom(value room.Room) roomResponse {
 	response := roomResponse{
 		ID:        strconv.FormatUint(value.ID, 10),
@@ -40,6 +42,7 @@ func publicRoom(value room.Room) roomResponse {
 	return response
 }
 
+// roomIdentity 取得本次请求已经验证的用户身份，失败时返回认证错误。
 func roomIdentity(c *app.RequestContext) (user.Identity, bool) {
 	value, _ := c.Get("identity")
 	identity, ok := value.(user.Identity)
@@ -49,6 +52,7 @@ func roomIdentity(c *app.RequestContext) (user.Identity, bool) {
 	return identity, ok
 }
 
+// readRoomID 将路径中的房间编号解析为规范正整数，拒绝无效输入。
 func readRoomID(c *app.RequestContext) (uint64, bool) {
 	value := c.Param("id")
 	id, err := strconv.ParseUint(value, 10, 64)
@@ -59,6 +63,7 @@ func readRoomID(c *app.RequestContext) (uint64, bool) {
 	return id, true
 }
 
+// readRoomObject 按指定字段解析房间操作的单个 JSON 对象，拒绝多余内容。
 func readRoomObject(c *app.RequestContext, input any) bool {
 	mediaType, params, err := mime.ParseMediaType(string(c.Request.Header.ContentType()))
 	charset := params["charset"]
@@ -85,11 +90,13 @@ func readRoomObject(c *app.RequestContext, input any) bool {
 	return true
 }
 
+// createRoom 验证建房输入与身份，通过场次变更准入后创建房间和首场直播。
 func (s *Server) createRoom(ctx context.Context, c *app.RequestContext) {
 	identity, ok := roomIdentity(c)
 	if !ok {
 		return
 	}
+	// input 只接收新房间标题，房主身份从认证结果取得。
 	var input struct {
 		Title string `json:"title"`
 	}
@@ -111,6 +118,7 @@ func (s *Server) createRoom(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 201, publicRoom(value))
 }
 
+// getRoom 解析路径编号并返回指定房间的公开信息。
 func (s *Server) getRoom(ctx context.Context, c *app.RequestContext) {
 	id, ok := readRoomID(c)
 	if !ok {
@@ -128,6 +136,7 @@ func (s *Server) getRoom(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, publicRoom(value))
 }
 
+// listRooms 校验状态、房主筛选和游标，返回房间分页列表。
 func (s *Server) listRooms(ctx context.Context, c *app.RequestContext) {
 	identity, ok := roomIdentity(c)
 	if !ok {
@@ -175,6 +184,7 @@ func (s *Server) listRooms(ctx context.Context, c *app.RequestContext) {
 	for _, value := range values {
 		items = append(items, publicRoom(value))
 	}
+	// 分页响应将本页公开房间列表和下一页游标一起返回。
 	response := struct {
 		Items      []roomResponse `json:"items"`
 		NextCursor *string        `json:"next_cursor"`
@@ -182,6 +192,7 @@ func (s *Server) listRooms(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, response)
 }
 
+// closeRoom 验证房主权限并关闭当前直播，成功后移除房间内的实时连接。
 func (s *Server) closeRoom(ctx context.Context, c *app.RequestContext) {
 	identity, ok := roomIdentity(c)
 	if !ok {
@@ -215,6 +226,7 @@ func (s *Server) closeRoom(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, publicRoom(value))
 }
 
+// reopenRoom 通过房间变更准入重新开播，初始化新场次所需的实时状态。
 func (s *Server) reopenRoom(ctx context.Context, c *app.RequestContext) {
 	identity, ok := roomIdentity(c)
 	if !ok {
@@ -243,6 +255,7 @@ func (s *Server) reopenRoom(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, publicRoom(value))
 }
 
+// roomError 将房间权限、状态、输入及依赖错误转换成统一 HTTP 响应。
 func (s *Server) roomError(ctx context.Context, c *app.RequestContext, err error) {
 	switch {
 	case errors.Is(err, room.ErrInvalidTitle), errors.Is(err, room.ErrInvalidList):

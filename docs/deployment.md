@@ -20,6 +20,7 @@ fi
 
 - 为 `LIVESTREAM_MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD` 分别填写独立的随机密码，可分别运行 `openssl rand -hex 24` 生成。
 - 为 `LIVESTREAM_JWT_SECRET` 填写 `openssl rand -base64 32` 的结果。API 要求至少 32 随机字节的标准 Base64 编码，迁移命令不读取此项。
+- `LIVESTREAM_PASSWORD_CONCURRENCY` 设置单 API 的密码计算并发，须为正整数，默认 4。名额只覆盖 Argon2id 派生，完成后释放，再进行后续数据库访问。按 CPU、可用内存和登录压测调整，配置变更在重启 API 后生效。
 - 示例默认 MySQL 地址为 `127.0.0.1:3306`。已有服务占用时，可统一将 `LIVESTREAM_MYSQL_ADDR` 改为 `127.0.0.1:13306`；Compose 和 Go 都读取该值。
 
 已有 `.env` 和数据库卷时继续使用原凭据。文件保持本地私有且不提交到 Git；前端不读取服务端密钥。MySQL 只在空数据目录初始化时使用环境中的账号和密码，修改 `.env` 不会同步修改已有数据库账号。更换 JWT 密钥会使旧令牌失效。

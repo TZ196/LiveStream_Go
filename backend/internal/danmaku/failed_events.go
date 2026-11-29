@@ -47,6 +47,7 @@ type FailedEvent struct {
 	ResolvedAt        *time.Time
 }
 
+// TableName 指定持久隔离记录使用 failed_events 表。
 func (FailedEvent) TableName() string { return "failed_events" }
 
 // Quarantine 在可靠隔离后才允许消费循环提交。只有 Worker 组推进数据库检查点。
@@ -97,6 +98,7 @@ func (repository *Repository) Quarantine(ctx context.Context, failed FailedRecor
 		Attempts:      failed.Attempts,
 		Status:        "OPEN",
 	}
+	// 隔离记录与持久化组检查点在这次事务内共同保存。
 	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 重放不能覆盖原始内容或人工处置结果，也不能使用 INSERT IGNORE 吞掉其他 SQL 错误。
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {

@@ -16,6 +16,7 @@ import (
 // RecentStore 是非权威的五分钟弹幕缓存；丢失不影响 Kafka 广播及持久化。
 type RecentStore struct{ client *redis.Client }
 
+// NewRecentStore 用已有 Redis 客户端创建最近弹幕缓存仓库。
 func NewRecentStore(client *redis.Client) *RecentStore { return &RecentStore{client: client} }
 
 const recentMaxItems = 300
@@ -53,6 +54,7 @@ func (store *RecentStore) Add(ctx context.Context, record Record) error {
 	return nil
 }
 
+// recentKey 生成带房间与场次标识的 V2 最近缓存键前缀。
 func recentKey(room, session string) string {
 	return "danmaku:recent:v2:{" + room + ":" + session + "}"
 }
@@ -66,10 +68,13 @@ var readRecentLua string
 
 var readRecent = redis.NewScript(readRecentLua)
 
+// RecentPage 返回最近弹幕页面及按集合成员定位的下一页游标。
 type RecentPage struct {
 	Items      []RecentItem `json:"items"`
 	NextCursor *string      `json:"next_cursor"`
 }
+
+// RecentItem 定义最近弹幕对外展示的事件、发送者、原文和接收时间。
 type RecentItem struct {
 	EventID   string `json:"event_id"`
 	RequestID string `json:"request_id"`

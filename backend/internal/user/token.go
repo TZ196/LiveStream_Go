@@ -16,6 +16,7 @@ var (
 	ErrTokenExpired = errors.New("登录已过期，请重新登录")
 )
 
+// Identity 保存令牌验证后得到的用户编号与身份有效期限。
 type Identity struct {
 	UserID    uint64
 	ExpiresAt time.Time
@@ -26,8 +27,10 @@ type Tokens struct {
 	key []byte
 }
 
+// NewTokens 复制签名密钥，创建后续签发与验证 JWT 的工具。
 func NewTokens(key []byte) *Tokens { return &Tokens{key: bytes.Clone(key)} }
 
+// Issue 为用户编号签发包含签发者、使用方和固定有效期的 HS256 令牌。
 func (t *Tokens) Issue(userID uint64) (string, error) {
 	now := time.Now().UTC().Truncate(time.Second)
 	claims := jwt.RegisteredClaims{
@@ -39,6 +42,7 @@ func (t *Tokens) Issue(userID uint64) (string, error) {
 	return token.SignedString(t.key)
 }
 
+// Parse 校验 JWT 签名、用途和时间，再把规范用户编号转换为可信身份。
 func (t *Tokens) Parse(encoded string) (Identity, error) {
 	if len(encoded) == 0 || len(encoded) > 4096 {
 		return Identity{}, ErrUnauthorized

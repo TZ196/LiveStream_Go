@@ -15,25 +15,27 @@ import (
 
 // Config 保存当前阶段需要的运行设置。
 type Config struct {
-	HTTPAddr        string        // HTTP 服务监听地址
-	LogLevel        slog.Level    // 日志最低输出级别
-	ShutdownTimeout time.Duration // 服务关闭时的最长等待时间
-	MySQLAddr       string        // MySQL 的 TCP 地址
-	MySQLDatabase   string        // 应用数据库名称
-	MySQLUser       string        // 应用数据库账号
-	MySQLPassword   string        // 仅从环境变量读取，不写入日志
-	JWTSecret       []byte        // Base64 环境变量解码后的签名密钥，不写入日志
+	HTTPAddr            string        // HTTP 服务监听地址
+	LogLevel            slog.Level    // 日志最低输出级别
+	ShutdownTimeout     time.Duration // 服务关闭时的最长等待时间
+	MySQLAddr           string        // MySQL 的 TCP 地址
+	MySQLDatabase       string        // 应用数据库名称
+	MySQLUser           string        // 应用数据库账号
+	MySQLPassword       string        // 仅从环境变量读取，不写入日志
+	JWTSecret           []byte        // Base64 环境变量解码后的签名密钥，不写入日志
+	PasswordConcurrency int           // 单 API 同时执行密码派生的上限
 }
 
 // Default 返回未指定配置时使用的默认值。
 func Default() Config {
 	return Config{
-		HTTPAddr:        "127.0.0.1:8080",
-		LogLevel:        slog.LevelInfo,
-		ShutdownTimeout: 30 * time.Second,
-		MySQLAddr:       "127.0.0.1:3306",
-		MySQLDatabase:   "livestream",
-		MySQLUser:       "livestream",
+		HTTPAddr:            "127.0.0.1:8080",
+		LogLevel:            slog.LevelInfo,
+		ShutdownTimeout:     30 * time.Second,
+		MySQLAddr:           "127.0.0.1:3306",
+		MySQLDatabase:       "livestream",
+		MySQLUser:           "livestream",
+		PasswordConcurrency: 4,
 	}
 }
 
@@ -56,6 +58,9 @@ MySQL 配置仅使用环境变量：
 
 JWT 配置仅使用环境变量：
   LIVESTREAM_JWT_SECRET      必填，至少 32 随机字节的标准 Base64 编码
+
+密码计算配置仅使用环境变量：
+  LIVESTREAM_PASSWORD_CONCURRENCY  正整数，默认 4，按机器资源与压测调整
 `
 
 // Load 按顺序合并配置，再检查最终值；此函数不启动 HTTP 服务。
@@ -141,6 +146,13 @@ func Load(args []string) (Config, error) {
 	cfg.HTTPAddr = httpAddr
 	cfg.LogLevel = logLevel
 	cfg.ShutdownTimeout = shutdownTimeout
+	if value, configured := os.LookupEnv("LIVESTREAM_PASSWORD_CONCURRENCY"); configured {
+		concurrency, err := strconv.Atoi(value)
+		if err != nil || concurrency < 1 {
+			return Config{}, errors.New("LIVESTREAM_PASSWORD_CONCURRENCY 必须是正整数")
+		}
+		cfg.PasswordConcurrency = concurrency
+	}
 	secretText := os.Getenv("LIVESTREAM_JWT_SECRET")
 	secret, err := base64.StdEncoding.Strict().DecodeString(secretText)
 	if err != nil || len(secret) < 32 {

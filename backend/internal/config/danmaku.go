@@ -7,6 +7,7 @@ import (
 	"strings"
 )
 
+// Danmaku 保存弹幕开关、审核词库、连接地址和两类消费者的数量。
 type Danmaku struct {
 	Enabled              bool
 	RedisAddr            string

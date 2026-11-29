@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// main 监听终止信号，为点赞榜单补建传递取消上下文并报告结果。
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -25,6 +26,7 @@ func main() {
 	slog.Info("leaderboard_backfill_complete")
 }
 
+// run 加载连接与投影配置，检查数据库结构后补建缺失的点赞榜单。
 func run(ctx context.Context) error {
 	cfg, err := config.LoadMySQL()
 	if err != nil {

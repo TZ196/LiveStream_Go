@@ -17,6 +17,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/logging"
 )
 
+// main 启动事件持久化进程，记录无法继续运行的初始化错误。
 func main() {
 	logger := logging.New(os.Stdout, slog.LevelInfo).With("service", "worker")
 	if err := run(); err != nil {
@@ -61,6 +62,7 @@ func run() error {
 	if likeConfig.Enabled {
 		repository := likes.NewPersistenceRepository(db)
 		workers.Add(1)
+		// 点赞持久化组独立运行与重试，结束时通知 Worker 等待者。
 		go func() {
 			defer workers.Done()
 			for ctx.Err() == nil {
@@ -93,6 +95,7 @@ func run() error {
 	if danmakuConfig.Enabled {
 		repository := danmaku.NewRepository(db)
 		workers.Add(1)
+		// 弹幕持久化组独立运行与隔离异常，结束时通知 Worker 等待者。
 		go func() {
 			defer workers.Done()
 			for ctx.Err() == nil {
@@ -101,6 +104,7 @@ func run() error {
 				cancel()
 				if err == nil {
 					slog.Info("persistence_consumer_running", "group", danmaku.PersistenceGroup, "state", "RUNNING")
+					// 正常记录先写入 MySQL，再记录从生产至持久化的延迟。
 					err = group.RunObserved(ctx, func(ctx context.Context, record danmaku.Record) error {
 						err := repository.Persist(ctx, record)
 						if err == nil && !record.ProducedAt.IsZero() && time.Now().After(record.ProducedAt) {

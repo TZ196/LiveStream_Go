@@ -12,7 +12,7 @@
 
 项目围绕两条业务规则展开。弹幕只有通过审核才能公开展示。点赞即使经历重试、换窗、关播或 Redis 重启，也必须计入正确的账号与场次。房间长期存在，每次开播有独立的 `session_id`。对弹幕要保留内容与发送顺序，对点赞可以合并多次点击，这决定了两条不同的数据链。
 
-本次核对的业务代码基线为 `8bb4d5a`，包含单账号观看归属与本机人数。下文引用的历史实验分别注明其版本或专项报告。
+本文按当前源码核对单账号观看、在线人数和密码并发配置。下文引用的历史实验分别注明其版本或专项报告。
 
 ### 从哪几个入口读源码
 
@@ -68,7 +68,7 @@ sequenceDiagram
     end
 ```
 
-**一次点赞在哪个故障窗口会重放。** 下图使用同一分区的“下一条位置”。正常 Redis 重启若通过数据与进度核验，就沿用原投影。图的后半段只展开两种进度不一致的情形。[正常核验](../backend/internal/likes/initializer.go)、[重放核对](../backend/internal/likes/kafka_consumer.go#L276)、[完整重建](../backend/internal/likes/recovery.go#L132)
+**一次点赞在哪个故障窗口会重放。** 下图使用同一分区的“下一条位置”。正常 Redis 重启若通过数据与进度核验，就沿用原投影。图的后半段只展开两种进度不一致的情形。[正常核验](../backend/internal/likes/initializer.go)、[重放核对](../backend/internal/likes/kafka_consumer.go#L279)、[完整重建](../backend/internal/likes/recovery.go#L134)
 
 ```mermaid
 sequenceDiagram
@@ -218,7 +218,7 @@ API 持有真实 WebSocket，处理准入、发布及实时分发。Worker 独�
 - 独立订阅
 - 端到端观察点
 
-**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L191) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence.go#L64)
+**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L202) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence.go#L71)
 
 **考察目的：** 看候选人能否给成功定义边界，并解释三个不同时间点。
 
@@ -257,7 +257,7 @@ API 持有真实 WebSocket，处理准入、发布及实时分发。Worker 独�
 - 可恢复性
 - 资源生命周期
 
-**问题来源：** [数据设计](design/database.md) · [场次观众对象](../backend/internal/realtime/audience.go) · [有效投影代次](../backend/internal/likes/persistence.go#L119)
+**问题来源：** [数据设计](design/database.md) · [场次观众对象](../backend/internal/realtime/audience.go) · [有效投影代次](../backend/internal/likes/persistence.go#L125)
 
 **考察目的：** 考察是否能为每份数据说明权威来源和丢失后的恢复依据。
 
@@ -296,7 +296,7 @@ MySQL 保存账号、场次、事件明细和数据库进度。Kafka 保存有�
 - 权限
 - 生命周期与历史隔离
 
-**问题来源：** [房间与场次事务](../backend/internal/room/repository.go#L48) · [房间领域模型](design/domain-model.md)
+**问题来源：** [房间与场次事务](../backend/internal/room/repository.go#L52) · [房间领域模型](design/domain-model.md)
 
 **考察目的：** 判断是否用正确的业务身份约束点赞、弹幕和迟到请求。
 
@@ -335,7 +335,7 @@ MySQL 保存账号、场次、事件明细和数据库进度。Kafka 保存有�
 - 能力降级
 - 独立进程观测
 
-**问题来源：** [HTTP 运维接口](design/api-spec.md#运维接口) · [点赞恢复状态机](../backend/cmd/api/likes.go#L54) · [Worker 指标](../backend/cmd/worker/metrics.go)
+**问题来源：** [HTTP 运维接口](design/api-spec.md#运维接口) · [点赞恢复状态机](../backend/cmd/api/likes.go#L59) · [Worker 指标](../backend/cmd/worker/metrics.go)
 
 **考察目的：** 检验能否界定故障影响面，防止单项业务恢复时误判整个 API。
 
@@ -420,7 +420,7 @@ Hertz 接入路由、中间件和统一错误响应，Service 用普通 Go 接�
 - 控制帧
 - 关闭码
 
-**问题来源：** [连接写循环](../backend/internal/realtime/delivery.go#L188) · [前端连接管理](../frontend/src/realtime.ts) · [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) · [Gorilla 并发契约](https://pkg.go.dev/github.com/gorilla/websocket@v1.5.3)
+**问题来源：** [连接写循环](../backend/internal/realtime/delivery.go#L199) · [前端连接管理](../frontend/src/realtime.ts) · [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) · [Gorilla 并发契约](https://pkg.go.dev/github.com/gorilla/websocket@v1.5.3)
 
 **考察目的：** 看能否把协议、库的并发约束和可见业务状态连起来。
 
@@ -462,7 +462,7 @@ HTTP/1.1 握手成功后，客户端和服务端在同一 TCP 连接上交换帧
 - 可运行队列
 - 容量验证
 
-**问题来源：** [连接生命周期](../backend/internal/realtime/manager.go) · [实际写循环](../backend/internal/realtime/delivery.go#L188) · [Go 运行时说明](https://go.dev/src/runtime/HACKING) · [网络轮询实现](https://go.dev/src/runtime/netpoll.go)
+**问题来源：** [连接生命周期](../backend/internal/realtime/manager.go) · [实际写循环](../backend/internal/realtime/delivery.go#L199) · [Go 运行时说明](https://go.dev/src/runtime/HACKING) · [网络轮询实现](https://go.dev/src/runtime/netpoll.go)
 
 **考察目的：** 检验能否从 I/O 等待进一步解释热房间 CPU 瓶颈。
 
@@ -690,7 +690,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 
 1. 每次生成 16 字节随机盐。校验时从记录还原盐与参数，重新派生后比较。
 2. 用户名先规范化，最终由数据库唯一键裁决，第二次插入命中唯一冲突后映射为用户名已占用。只在应用里先查一次会有竞态。
-3. 当前单次派生配置约 19 MiB 内存和两轮计算，用容量为 4 的槽限制同进程密码计算并发，入口还按来源 IP 限频。
+3. 当前单次派生配置约 19 MiB 内存和两轮计算，API 用 LIVESTREAM_PASSWORD_CONCURRENCY 配置并发数，默认 4。名额只覆盖派生函数，登录查库与注册写库在名额范围外，入口另按来源 IP 限频。
 4. 登录对未知用户也执行虚拟密码校验并返回统一错误，使账号是否存在更难从响应区分，也要为该计算预留容量。
 5. 服务端校验 令牌的 HS256 签名、签发者、接收者、用户标识和时间。刷新时前端从 localStorage 取令牌并调用 /users/me 恢复身份。退出会清凭据，已发令牌按 30 分钟有效期失效。
 
@@ -712,7 +712,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 活动场次唯一性
 - 在途边界
 
-**问题来源：** [房间事务](../backend/internal/room/repository.go#L81) · [活动场次约束](../backend/migrations/000004_create_sessions_likes.go) · [弹幕准入](../backend/internal/danmaku/service.go#L64) · [点赞准入](../backend/internal/realtime/likes.go)
+**问题来源：** [房间事务](../backend/internal/room/repository.go#L89) · [活动场次约束](../backend/migrations/000004_create_sessions_likes.go) · [弹幕准入](../backend/internal/danmaku/service.go#L73) · [点赞准入](../backend/internal/realtime/likes.go)
 
 **考察目的：** 区分事务内的互斥与数据库、Kafka 之间的业务边界。
 
@@ -754,7 +754,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 升级
 - ROOM_STATE
 
-**问题来源：** [签发路由](../backend/internal/httpserver/realtime.go#L70) · [票据仓](../backend/internal/realtime/ticket.go#L34) · [握手流程](../backend/internal/realtime/manager.go)
+**问题来源：** [签发路由](../backend/internal/httpserver/realtime.go#L72) · [票据仓](../backend/internal/realtime/ticket.go#L34) · [握手流程](../backend/internal/realtime/manager.go)
 
 **考察目的：** 考察认证是否覆盖从 HTTP 到可互动状态的全过程。
 
@@ -796,7 +796,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 原子替换
 - 在线人数
 
-**问题来源：** [接管与人数](../backend/internal/realtime/presence.go#L58) · [原子登记](../backend/internal/realtime/lua/claim_owner.lua) · [双窗口验证](verification/reports/ws-presence.md)
+**问题来源：** [接管与人数](../backend/internal/realtime/presence.go#L61) · [原子登记](../backend/internal/realtime/lua/claim_owner.lua) · [双窗口验证](verification/reports/ws-presence.md)
 
 **考察目的：** 验证是否真正处理了两个活连接重叠和旧清理迟到。
 
@@ -838,7 +838,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 冻结事件
 - 结果未知
 
-**问题来源：** [提交状态机](../backend/internal/danmaku/service.go#L64) · [登记脚本](../backend/internal/danmaku/lua/begin_request.lua) · [条件变更](../backend/internal/danmaku/lua/change_request.lua) · [客户端队首](../frontend/src/danmaku.ts)
+**问题来源：** [提交状态机](../backend/internal/danmaku/service.go#L73) · [登记脚本](../backend/internal/danmaku/lua/begin_request.lua) · [条件变更](../backend/internal/danmaku/lua/change_request.lua) · [客户端队首](../frontend/src/danmaku.ts)
 
 **考察目的：** 用一次超时贯穿准入、审核和跨系统幂等。
 
@@ -1006,7 +1006,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 投影版本
 - 个人数据
 
-**问题来源：** [服务端榜单推送](../backend/internal/realtime/likes_leaderboard.go) · [前端合并](../frontend/src/leaderboard.ts) · [榜单与个人查询](../backend/internal/httpserver/realtime.go#L179) · [总数帧的版本检查](../frontend/src/likes.ts#L227)
+**问题来源：** [服务端榜单推送](../backend/internal/realtime/likes_leaderboard.go) · [前端合并](../frontend/src/leaderboard.ts) · [榜单与个人查询](../backend/internal/httpserver/realtime.go#L183) · [总数帧的版本检查](../frontend/src/likes.ts#L227)
 
 **考察目的：** 考察有状态页面怎样发现消息缺口并自行收敛。
 
@@ -1094,7 +1094,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - Socket 写入
 - 跨实例
 
-**问题来源：** [场次队列](../backend/internal/realtime/audience.go#L69) · [串行分发与扇出](../backend/internal/realtime/danmaku_delivery.go#L55) · [连接发送](../backend/internal/realtime/delivery.go#L143)
+**问题来源：** [场次队列](../backend/internal/realtime/audience.go#L77) · [串行分发与扇出](../backend/internal/realtime/danmaku_delivery.go#L56) · [连接发送](../backend/internal/realtime/delivery.go#L153)
 
 **考察目的：** 从“一条消息到一万个人”追问计算、队列、语义和扩展成本。
 
@@ -1178,7 +1178,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - 失效复核
 - 可取消锁
 
-**问题来源：** [场次锁与移除](../backend/internal/realtime/audience.go) · [广播遍历](../backend/internal/realtime/danmaku_delivery.go#L69) · [连接停用](../backend/internal/realtime/presence.go#L81)
+**问题来源：** [场次锁与移除](../backend/internal/realtime/audience.go) · [广播遍历](../backend/internal/realtime/danmaku_delivery.go#L71) · [连接停用](../backend/internal/realtime/presence.go#L85)
 
 **考察目的：** 考察共享对象的生命周期和锁持有范围。
 
@@ -1218,7 +1218,7 @@ Manager 管场次索引，场次锁保护客户端集合。广播在锁内复制
 - 物理配额
 - 资源释放
 
-**问题来源：** [票据限频](../backend/internal/httpserver/realtime.go#L38) · [资源预留](../backend/internal/realtime/presence.go#L27) · [小配额验收](verification/reports/ws-presence.md)
+**问题来源：** [票据限频](../backend/internal/httpserver/realtime.go#L39) · [资源预留](../backend/internal/realtime/presence.go#L28) · [小配额验收](verification/reports/ws-presence.md)
 
 **考察目的：** 区分“只显示一个观众”和“只占一份物理资源”。
 
@@ -1300,7 +1300,7 @@ Manager 管场次索引，场次锁保护客户端集合。广播在锁内复制
 - 状态合并
 - 弱网观众
 
-**问题来源：** [实时处理顺序](../backend/cmd/api/likes.go) · [快照同步与推送](../backend/internal/realtime/likes_updates.go#L21) · [Redis 去重](../backend/internal/likes/lua/project_like.lua)
+**问题来源：** [实时处理顺序](../backend/cmd/api/likes.go) · [快照同步与推送](../backend/internal/realtime/likes_updates.go#L22) · [Redis 去重](../backend/internal/likes/lua/project_like.lua)
 
 **考察目的：** 检验是否清楚哪个步骤必须可靠完成、哪个允许合并。
 
@@ -1340,7 +1340,7 @@ Redis 是即时计数和榜单的数据来源。本机有观众时还要把新�
 - WaitGroup
 - 退出顺序
 
-**问题来源：** [连接关闭与等待](../backend/internal/realtime/manager.go#L257) · [场次销毁](../backend/internal/realtime/audience.go#L191) · [分发等待](../backend/internal/realtime/danmaku_delivery.go) · [API 关闭](../backend/cmd/api/main.go)
+**问题来源：** [连接关闭与等待](../backend/internal/realtime/manager.go#L263) · [场次销毁](../backend/internal/realtime/audience.go#L204) · [分发等待](../backend/internal/realtime/danmaku_delivery.go) · [API 关闭](../backend/cmd/api/main.go)
 
 **考察目的：** 从协程的创建者追到退出信号与验证手段。
 
@@ -1424,7 +1424,7 @@ Redis 是即时计数和榜单的数据来源。本机有观众时还要把新�
 - LIMIT+1
 - 执行计划
 
-**问题来源：** [历史查询](../backend/internal/danmaku/persistence.go#L174) · [房间与场次索引](../backend/migrations/000007_create_danmaku_messages.go#L20) · [回填查询](../backend/internal/danmaku/recent_recovery.go#L198) · [MySQL 复合索引](https://dev.mysql.com/doc/refman/8.4/en/multiple-column-indexes.html)
+**问题来源：** [历史查询](../backend/internal/danmaku/persistence.go#L186) · [房间与场次索引](../backend/migrations/000007_create_danmaku_messages.go#L20) · [回填查询](../backend/internal/danmaku/recent_recovery.go#L204) · [MySQL 复合索引](https://dev.mysql.com/doc/refman/8.4/en/multiple-column-indexes.html)
 
 **考察目的：** 要求从真实查询条件推导索引并指出另一条查询的代价。
 
@@ -1588,7 +1588,7 @@ ZSET 用服务端收到时间作 score，序列化事件作 member。新事件�
 - 提交边界
 - 所有权复核
 
-**问题来源：** [回填流程](../backend/internal/danmaku/recent_recovery.go#L86) · [写入互斥](../backend/internal/danmaku/lua/recent_add.lua) · [条件切换](../backend/internal/danmaku/lua/recent_finish.lua)
+**问题来源：** [回填流程](../backend/internal/danmaku/recent_recovery.go#L90) · [写入互斥](../backend/internal/danmaku/lua/recent_add.lua) · [条件切换](../backend/internal/danmaku/lua/recent_finish.lua)
 
 **考察目的：** 让候选人分别说明“谁能发布结果”和“结果包含到哪里”。
 
@@ -1630,7 +1630,7 @@ ZSET 用服务端收到时间作 score，序列化事件作 member。新事件�
 - noeviction
 - 重建峰值
 
-**问题来源：** [Compose 的 Redis 选项](../deployments/docker/compose.yaml) · [去重期限与投影](../backend/internal/likes/projection.go) · [新版本重建](../backend/internal/likes/recovery.go) · [过老消息保护](../backend/internal/likes/kafka_consumer.go#L316)
+**问题来源：** [Compose 的 Redis 选项](../deployments/docker/compose.yaml) · [去重期限与投影](../backend/internal/likes/projection.go) · [新版本重建](../backend/internal/likes/recovery.go) · [过老消息保护](../backend/internal/likes/kafka_consumer.go#L319)
 
 **考察目的：** 让候选人把可重建缓存和参与正确性的记录分开估算。
 
@@ -1760,7 +1760,7 @@ live.events 承载点赞，live-realtime 做投影，live-persistence 落库。l
 - 内容绑定
 - 去重层次
 
-**问题来源：** [点赞事件构造](../backend/internal/likes/event.go#L75) · [弹幕事件构造](../backend/internal/danmaku/event.go) · [弹幕请求核对](../backend/internal/danmaku/service.go#L64)
+**问题来源：** [点赞事件构造](../backend/internal/likes/event.go#L77) · [弹幕事件构造](../backend/internal/danmaku/event.go) · [弹幕请求核对](../backend/internal/danmaku/service.go#L73)
 
 **考察目的：** 区分协议重传、应用重试、消费重放和前端重复展示。
 
@@ -1844,7 +1844,7 @@ Worker 在一个数据库事务内完成幂等核对、业务写入和分区检�
 - Topic ID
 - 分区 next_offset
 
-**问题来源：** [启动核验](../backend/internal/likes/initializer.go#L89) · [进度检查](../backend/internal/likes/recovery.go#L50) · [重放区间验证](../backend/internal/likes/kafka_consumer.go#L276) · [Redis 持久化机制](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+**问题来源：** [启动核验](../backend/internal/likes/initializer.go#L91) · [进度检查](../backend/internal/likes/recovery.go#L52) · [重放区间验证](../backend/internal/likes/kafka_consumer.go#L279) · [Redis 持久化机制](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
 
 **考察目的：** 考察是否理解“执行成功但提交失败”是预期窗口。
 
@@ -1889,7 +1889,7 @@ run_id 变化触发核验。系统核对 MySQL 当前有效投影版本、Topic 
 - 去重恢复
 - 发布新版本
 
-**问题来源：** [重建控制器](../backend/internal/likes/recovery.go#L132) · [完整性检查](../backend/internal/likes/persistence.go) · [隔离实验](verification/reports/like-recovery.md#实际结果)
+**问题来源：** [重建控制器](../backend/internal/likes/recovery.go#L134) · [完整性检查](../backend/internal/likes/persistence.go) · [隔离实验](verification/reports/like-recovery.md#实际结果)
 
 **考察目的：** 检验候选人是否能说明“知道缺了什么”和“证明恢复完整”的区别。
 
@@ -1934,7 +1934,7 @@ run_id 变化触发核验。系统核对 MySQL 当前有效投影版本、Topic 
 - run_id
 - 接管窗口
 
-**问题来源：** [归属登记与核对](../backend/internal/realtime/ownership.go#L146) · [续期批次](../backend/internal/realtime/presence.go#L224) · [续期条件](../backend/internal/realtime/lua/renew_owner.lua) · [归属验证](verification/reports/ws-presence.md)
+**问题来源：** [归属登记与核对](../backend/internal/realtime/ownership.go#L153) · [续期批次](../backend/internal/realtime/presence.go#L240) · [续期条件](../backend/internal/realtime/lua/renew_owner.lua) · [归属验证](verification/reports/ws-presence.md)
 
 **考察目的：** 辨别“全局当前登记唯一”和“所有旧 Socket 瞬时断开”的差别。
 
@@ -1976,7 +1976,7 @@ Redis 中一个用户只有一份当前归属，本机替换可直接关闭旧�
 - 幂等隔离
 - 错误分类
 
-**问题来源：** [有限重试](../backend/internal/danmaku/kafka_consumer.go#L117) · [隔离事务](../backend/internal/danmaku/failed_events.go#L54) · [失败表主键](../backend/migrations/000008_create_failed_events.go) · [各组处理入口](../backend/cmd/api/danmaku.go)
+**问题来源：** [有限重试](../backend/internal/danmaku/kafka_consumer.go#L118) · [隔离事务](../backend/internal/danmaku/failed_events.go#L55) · [失败表主键](../backend/migrations/000008_create_failed_events.go) · [各组处理入口](../backend/cmd/api/danmaku.go)
 
 **考察目的：** 检验遇到坏输入时既有前进性又有审计依据。
 
@@ -2315,7 +2315,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 批量事务
 - 反压与公平
 
-**问题来源：** [逐条持久化路径](../backend/internal/danmaku/persistence.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L104) · [部署约束](../deployments/docker/compose.yaml)
+**问题来源：** [逐条持久化路径](../backend/internal/danmaku/persistence.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L113) · [部署约束](../deployments/docker/compose.yaml)
 
 **考察目的：** 考察面对量级题时，能否提出有数据口径的扩展步骤。
 
@@ -2357,7 +2357,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 去重证据
 - 成本权衡
 
-**问题来源：** [现有检查与全量路径](../backend/internal/likes/recovery.go) · [已有区间核查](../backend/internal/likes/kafka_consumer.go#L276) · [恢复设计](design/reliability.md)
+**问题来源：** [现有检查与全量路径](../backend/internal/likes/recovery.go) · [已有区间核查](../backend/internal/likes/kafka_consumer.go#L279) · [恢复设计](design/reliability.md)
 
 **考察目的：** 明确可行的优化需要哪些证明，防止按“总数差”盲补。
 
@@ -2399,7 +2399,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 故障不确定性
 - 实现成本
 
-**问题来源：** [当前状态与发布顺序](../backend/internal/danmaku/service.go#L64) · [Redis 身份变化保护](../backend/internal/danmaku/requests.go) · [持久化查回](../backend/internal/danmaku/persistence.go)
+**问题来源：** [当前状态与发布顺序](../backend/internal/danmaku/service.go#L73) · [Redis 身份变化保护](../backend/internal/danmaku/requests.go) · [持久化查回](../backend/internal/danmaku/persistence.go)
 
 **考察目的：** 比较符合本项目规模的简化方案，以及加强保证时要付什么代价。
 
@@ -2441,7 +2441,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 隔离与对账
 - 可用性
 
-**问题来源：** [接受入口](../backend/internal/realtime/likes.go) · [投影冲突映射](../backend/internal/likes/projection.go) · [点赞恢复门控](../backend/cmd/api/likes.go) · [房间门控](../backend/internal/realtime/manager.go#L273)
+**问题来源：** [接受入口](../backend/internal/realtime/likes.go) · [投影冲突映射](../backend/internal/likes/projection.go) · [点赞恢复门控](../backend/cmd/api/likes.go) · [房间门控](../backend/internal/realtime/manager.go#L279)
 
 **考察目的：** 检验能否主动承认一个能从当前代码推出的真实缺陷，并提出可验证的修复。
 
@@ -2549,15 +2549,15 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 
 | 优先级 | 证据与触发场景 | 候选改法及如何验收 |
 | --- | --- | --- |
-| 高 | **点赞异内容冲突会扩大故障范围。** 已接受消息在投影时发生指纹冲突，进入 BLOCKED，并影响部分房间变更。[投影实现](../backend/internal/likes/projection.go)、[准入门控](../backend/internal/realtime/manager.go#L273) | 入口绑定请求身份与次数，给历史冲突定义两组一致的隔离裁决。用同号异内容、重放与无关房间操作同时验证。[056](#q056) |
+| 高 | **点赞异内容冲突会扩大故障范围。** 已接受消息在投影时发生指纹冲突，进入 BLOCKED，并影响部分房间变更。[投影实现](../backend/internal/likes/projection.go)、[准入门控](../backend/internal/realtime/manager.go#L279) | 入口绑定请求身份与次数，给历史冲突定义两组一致的隔离裁决。用同号异内容、重放与无关房间操作同时验证。[056](#q056) |
 | 高 | **单 Broker 单副本。** 已确认记录依赖本地唯一副本，磁盘级故障会影响可恢复性。[Compose](../deployments/docker/compose.yaml) | 多副本及最小同步副本配置需要独立部署验证，检查缺副本时的拒写和重新选主后的已确认记录。[012](#q012) |
 | 高 | **Redis 的业务键和可回填缓存共用资源。** 目前指定 noeviction，未设显式 maxmemory 和自动阈值保护。重建还需容纳新旧 epoch。[部署配置](../deployments/docker/compose.yaml)、[重建流程](../backend/internal/likes/recovery.go) | 测各类键实占、持续增长与重建峰值，再设置内存预算、告警和保留去重证据的准入措施。[037](#q037) |
 | 高 | **弹幕存在无法快速确认的旧请求。** Redis 身份变化时，冻结记录缺失且 SQL 尚无结果，成功与否可能长期未知。[请求账本](../backend/internal/danmaku/requests.go)、[当前状态](status.md#待解决问题) | 保留原请求和可见的待核对状态。若产品要求可查询终局，评估耐久请求表与事务外发，并重定义 ACK。[055](#q055) |
 | 高 | **多 API 扩容有三个业务缺口。** 本地票据、单组分区投递给单节点、本地人数各有跨节点问题。[票据仓](../backend/internal/realtime/ticket.go)、[成员集合](../backend/internal/realtime/presence.go) | 两节点实际分流，同房发一条弹幕、换房再停一个节点，核验跨节点收帧和人数收敛。[052](#q052) |
 | 中 | **热房扇出和连接写带宽待测。** 每事件对本机 N 个观众尝试 N 次投递，持续输入过快会向 Kafka 传递反压。[广播实现](../backend/internal/realtime/danmaku_delivery.go) | 同时改变观众数与发送率，记录尾延迟、积压和慢连接退出。据结果决定分片扇出或热房公平配额。[024](#q024)、[048](#q048) |
-| 中 | **缓存写扫描和直接历史查询有代价。** 最近缓存可能逐个解 JSON。SQL 历史有分页上限，缺专用的用户频率与并发预算，回填还可能扫旧行。[Lua](../backend/internal/danmaku/lua/recent_add.lua)、[历史入口](../backend/internal/httpserver/danmaku.go)、[回填 SQL](../backend/internal/danmaku/recent_recovery.go#L198) | 分别测脚本耗时、历史池等待和回填扫描行数，再评估旁路指纹索引、查询预算或新索引。[032](#q032)、[034](#q034)、[035](#q035) |
+| 中 | **缓存写扫描和直接历史查询有代价。** 最近缓存可能逐个解 JSON。SQL 历史有分页上限，缺专用的用户频率与并发预算，回填还可能扫旧行。[Lua](../backend/internal/danmaku/lua/recent_add.lua)、[历史入口](../backend/internal/httpserver/danmaku.go)、[回填 SQL](../backend/internal/danmaku/recent_recovery.go#L204) | 分别测脚本耗时、历史池等待和回填扫描行数，再评估旁路指纹索引、查询预算或新索引。[032](#q032)、[034](#q034)、[035](#q035) |
 | 中 | **签票峰值可能出现锁竞争。** 当前在票据表的互斥锁内扫描过期项，表设 10,000 条上限。[签票代码](../backend/internal/realtime/ticket.go#L34) | 测批量申请、集中到期及高水位时的锁等待和握手成功率，再决定是否分桶过期或拆锁。[016](#q016)、[027](#q027) |
-| 中 | **重建有时间与一致性边界。** 全量扫描、数据库一致快照及在旁构建新版本均有成本。一次重建尝试的预算是 2 分钟，数据量大时可能反复超时，恢复中再次掉电也未做自动接管。[重建预算](../backend/cmd/api/likes.go)、[恢复代码](../backend/internal/likes/recovery.go#L132)、[专项边界](verification/reports/like-recovery.md#交付边界) | 按场次数、活跃用户数和事件量测重建耗时、内存及 SQL 压力，只有可信基线和完整日志可用时再评估增量重放。[043](#q043)、[054](#q054) |
+| 中 | **重建有时间与一致性边界。** 全量扫描、数据库一致快照及在旁构建新版本均有成本。一次重建尝试的预算是 2 分钟，数据量大时可能反复超时，恢复中再次掉电也未做自动接管。[重建预算](../backend/cmd/api/likes.go)、[恢复代码](../backend/internal/likes/recovery.go#L134)、[专项边界](verification/reports/like-recovery.md#交付边界) | 按场次数、活跃用户数和事件量测重建耗时、内存及 SQL 压力，只有可信基线和完整日志可用时再评估增量重放。[043](#q043)、[054](#q054) |
 | 中 | **长期运营证据和失败处理工具不足。** 弹幕业务组有隔离表，后续自动修复/管理界面、通用积压阈值和小时级容量尚待交付。[隔离表](../backend/migrations/000008_create_failed_events.go)、[项目状态](status.md#待解决问题) | 分别验收故障留证、修复后重放与同负载长稳，不把短测确认数换算成生产 SLA。[045](#q045)、[051](#q051) |
 
 <a name="top30"></a>

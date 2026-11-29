@@ -9,6 +9,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/likes"
 )
 
+// likeUpdate 保存准备合并推送的场次总数、点赞版本和投影身份。
 type likeUpdate struct {
 	RoomID    string `json:"room_id"`
 	SessionID string `json:"session_id"`
@@ -84,6 +85,7 @@ func (manager *Manager) QueueLikeUpdate(ctx context.Context, event likes.LikeEve
 	return nil
 }
 
+// likeFrame 定义点赞总数的 WebSocket 信封及可选的发送时间采样字段。
 type likeFrame struct {
 	Version        int         `json:"version"`
 	Type           string      `json:"type"`
@@ -110,8 +112,10 @@ func (manager *Manager) RunLikeUpdates(ctx context.Context) {
 	}
 }
 
+// flushLikeUpdates 从各场次取出最新待发总数，释放场次锁后分发并记录入队指标。
 func (manager *Manager) flushLikeUpdates() {
 	start := time.Now()
+	// 每轮总数合并分发结束时记录整轮扫描耗时。
 	defer func() { manager.metrics.flush.Observe(time.Since(start).Seconds()) }()
 	for _, view := range manager.roomList() {
 		// 忙场次保留 pending，下一轮继续，不耽误其他场次。

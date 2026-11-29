@@ -35,6 +35,7 @@ type watchTicketLimiter struct {
 	counts map[uint64]int
 }
 
+// handle 按已认证账号限制观看票据申请频率，超限时返回可重试时间。
 func (l *watchTicketLimiter) handle(ctx context.Context, c *app.RequestContext) {
 	identity, ok := roomIdentity(c)
 	if !ok {
@@ -49,6 +50,7 @@ func (l *watchTicketLimiter) handle(ctx context.Context, c *app.RequestContext) 
 	c.Next(ctx)
 }
 
+// retryAfter 累计本机账号在当前十秒窗口的申请次数，返回应等待的秒数。
 func (l *watchTicketLimiter) retryAfter(userID uint64, now int64) int64 {
 	const windowSeconds = 10
 	l.mu.Lock()
@@ -76,6 +78,7 @@ func (s *Server) issueWSTicket(ctx context.Context, c *app.RequestContext) {
 	if !ok {
 		return
 	}
+	// input 只接收主动进入或恢复观看所需的方式与原观看编号。
 	var input struct {
 		Mode    string `json:"mode"`
 		WatchID string `json:"watch_id"`
@@ -118,6 +121,7 @@ func (s *Server) issueWSTicket(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 201, map[string]any{"ticket": encoded, "expires_at": expires.UTC().Format(time.RFC3339Nano), "ws_path": fmt.Sprintf("/ws/rooms/%d?ticket=%s", roomID, encoded), "session_id": fmt.Sprint(session.ID), "watch_id": watchID})
 }
 
+// roomStats 校验观看房间并返回本机 RoomHub 管理的当前在线人数。
 func (s *Server) roomStats(ctx context.Context, c *app.RequestContext) {
 	roomID, ok := readRoomID(c)
 	if !ok {

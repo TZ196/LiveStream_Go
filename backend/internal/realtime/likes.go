@@ -113,8 +113,10 @@ func (manager *Manager) SetAvailable(available bool) {
 	}
 }
 
+// State 读取点赞检查、就绪、恢复中或阻断的当前状态。
 func (manager *Manager) State() string { return manager.state.Load().(string) }
 
+// Available 读取点赞是否已经开放新请求准入。
 func (manager *Manager) Available() bool { return manager.available.Load() }
 
 // Pause 只封闭点赞准入并等待本业务在途发布，保留共享 WebSocket 和弹幕。
@@ -137,6 +139,7 @@ func (manager *Manager) waitForLikePublishes() {
 	defer manager.likeAdmission.Unlock()
 }
 
+// UseProjection 切换到已验证的点赞投影，版本变化时重置本机快照并恢复准入。
 func (manager *Manager) UseProjection(projection *likes.ProjectionRepository, initializer *likes.ProjectionInitializer) {
 	old := manager.current.Load()
 	if old.epoch != projection.Epoch() {

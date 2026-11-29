@@ -2,6 +2,7 @@ package migrations
 
 import "gorm.io/gorm"
 
+// tightenUsernameV2 更新用户名检查约束，收紧数据库中允许保存的账号格式。
 func tightenUsernameV2(db *gorm.DB) error {
 	// 用 GORM 执行单条 ALTER，保证同名约束原子替换。
 	// 分别调用 DropConstraint/CreateConstraint 会在中途失败时留下没有约束的表。

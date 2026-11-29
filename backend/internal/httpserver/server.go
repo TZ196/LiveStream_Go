@@ -94,6 +94,7 @@ func (s *Server) MarkStopping() {
 	s.state.Store(stateStopping)
 }
 
+// healthResponse 定义进程存活探针的状态响应。
 type healthResponse struct {
 	Status string `json:"status"`
 }
@@ -105,6 +106,7 @@ func health(_ context.Context, c *app.RequestContext) {
 	c.JSON(consts.StatusOK, response)
 }
 
+// readinessResponse 返回 HTTP 就绪、MySQL 依赖及各互动业务的独立状态。
 type readinessResponse struct {
 	Status       string            `json:"status"`
 	Stage        string            `json:"stage"`

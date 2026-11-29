@@ -20,6 +20,8 @@ type receivedAtKey struct{}
 type Publisher interface {
 	Publish(context.Context, Event) error
 }
+
+// Service 协调弹幕请求核对、房间准入、限频、审核与 Kafka 发布。
 type Service struct {
 	Store      *RequestStore
 	Repository *Repository
@@ -32,11 +34,18 @@ type Service struct {
 	Metrics    *Metrics
 }
 
+// NewService 组装请求仓库、数据库、审核器和生产者，供实时接入层提交弹幕。
 func NewService(store *RequestStore, repository *Repository, moderator *Moderator, publisher Publisher, rooms *room.Service, users *user.Repository) *Service {
 	return &Service{Store: store, Repository: repository, Moderator: moderator, publisher: publisher, rooms: rooms, users: users, Metrics: NewMetrics()}
 }
-func (service *Service) SetHealthy(value bool)   { service.healthy.Store(value) }
+
+// SetHealthy 更新新弹幕提交依赖是否已核验可用。
+func (service *Service) SetHealthy(value bool) { service.healthy.Store(value) }
+
+// SetConsuming 更新弹幕实时组是否已开始消费，参与新请求可用性判断。
 func (service *Service) SetConsuming(value bool) { service.consuming.Store(value) }
+
+// Available 综合审核器、依赖、消费状态与请求账本保护判断新弹幕能否准入。
 func (service *Service) Available() bool {
 	return service.Moderator != nil && service.healthy.Load() && service.consuming.Load() && service.Store.NewAllowed()
 }
@@ -64,6 +73,7 @@ func storedEvent(raw string, candidate Event) (Event, error) {
 func (service *Service) Submit(ctx context.Context, userID, roomID, sessionID, requestID, content string) (Event, error) {
 	started := time.Now()
 	ctx = context.WithValue(ctx, receivedAtKey{}, started)
+	// 任一路径返回时都记录本次弹幕提交耗时。
 	defer func() { service.Metrics.Submit.Observe(time.Since(started).Seconds()) }()
 	candidate, err := NewRequest(userID, roomID, sessionID, requestID, content, time.Now())
 	if err != nil {
@@ -146,6 +156,7 @@ func (service *Service) Submit(ctx context.Context, userID, roomID, sessionID, r
 	default:
 		return Event{}, failure("DANMAKU_UNAVAILABLE", "弹幕请求状态无效", true)
 	}
+	// 提交结束后条件释放本次执行权，冻结内容仍留给原请求重试。
 	defer func() {
 		finish, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -208,6 +219,7 @@ func (service *Service) Submit(ctx context.Context, userID, roomID, sessionID, r
 	return event, nil
 }
 
+// AsFault 保留已分类的弹幕错误，将未知错误转换成可重试的服务不可用提示。
 func AsFault(err error) *Fault {
 	var fault *Fault
 	if errors.As(err, &fault) {

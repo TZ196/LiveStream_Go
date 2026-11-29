@@ -22,6 +22,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// main 读取 API 配置并启动服务，启动或运行失败时记录原因并以失败状态退出。
 func main() {
 	// 配置读取失败时也需要记录日志，此时先使用默认日志级别。
 	startupLogger := logging.New(os.Stdout, slog.LevelInfo)
@@ -78,7 +79,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	}
 	// 在入口组装业务依赖：Repository 使用 GORM，Service 使用 Repository。
 	userRepository := user.NewRepository(db)
-	userService, err := user.NewService(userRepository)
+	userService, err := user.NewService(userRepository, cfg.PasswordConcurrency)
 	if err != nil {
 		return errors.Join(err, database.Close(db))
 	}
@@ -104,10 +105,13 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	}
 	capabilities, stopCapabilities := context.WithCancel(runCtx)
 	var realtimeJobs sync.WaitGroup
+	// 按父上下文维护实时能力状态，退出后由主入口统一等待回收。
 	realtimeJobs.Go(func() { manager.RunCapabilities(capabilities) })
 	if wsRedis != nil {
+		// 维护本机人数、归属续租和替换通知，退出后由主入口统一等待回收。
 		realtimeJobs.Go(func() { manager.RunPresence(capabilities) })
 	}
+	// 进程退出时取消实时后台任务并等待收尾，随后释放归属 Redis 客户端。
 	defer func() {
 		stopCapabilities()
 		realtimeJobs.Wait()
@@ -126,6 +130,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	// Hertz 会调用这个函数等待运行错误或停止信号。
 	// Spin 不直接返回错误，因此需要保存监听失败的原因。
 	var serveErr error
+	// Hertz 执行退出协调时调用，等待系统退出信号或监听错误后标记服务停止。
 	waitForShutdown := func(serverErrors chan error) error {
 		select {
 		case err := <-serverErrors:

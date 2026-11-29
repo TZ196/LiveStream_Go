@@ -54,6 +54,7 @@ type Manager struct {
 	onlineRevision  uint64
 }
 
+// frame 定义浏览器上行帧的协议版本、类型、场次、请求编号与业务载荷。
 type frame struct {
 	Version   int             `json:"version"`
 	Type      string          `json:"type"`
@@ -102,6 +103,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	// 登记成功即可归还这个账号的握手名额。已入房的连接持续占用总配额，直到读写循环都退出。
 	defer manager.freeConnection()
 	reserved := true
+	// 握手中途失败时归还账号握手标记，成功登记后由正常路径提前归还。
 	defer func() {
 		if reserved {
 			manager.endHandshake(userID)
@@ -124,6 +126,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		http.Error(writer, "connection unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// 升级握手时再次检查 Origin 与票据绑定来源一致。
 	upgrader := websocket.Upgrader{HandshakeTimeout: 3 * time.Second, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == proof.origin }}
 	socket, err := upgrader.Upgrade(writer, request, nil)
 	if err != nil {
@@ -177,6 +180,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	initial := manager.roomState(request.Context(), roomID, session.ID, client.probe != nil)
 	// 注册之后的增量已在有界连接队列中，首屏仍由唯一写协程最先发送。
 	writerDone := make(chan struct{})
+	// 唯一写循环退出后摘除成员、发送关闭原因，并通知读循环收尾。
 	go func() {
 		defer close(writerDone)
 		client.writeLoop(initial)
@@ -196,6 +200,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 func (manager *Manager) readMessages(client *connection, proof ticket) {
 	socket := client.socket
 	socket.SetReadLimit(8 * 1024)
+	// 每次设置读期限时同时考虑心跳窗口、账号有效期和连接租约。
 	deadline := func() time.Time {
 		next := time.Now().Add(60 * time.Second)
 		if proof.identity.ExpiresAt.Before(next) {
@@ -254,6 +259,7 @@ func (manager *Manager) DetachRoom(roomID uint64) {
 	manager.detachRooms(roomID, "room_closed")
 }
 
+// Close 封闭新准入、停用本机连接与场次分发，并等待相关协程退出。
 func (manager *Manager) Close() {
 	manager.admission.Lock()
 	manager.stopping = true

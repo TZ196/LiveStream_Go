@@ -61,6 +61,7 @@ func (initializer *ProjectionInitializer) BackfillLeaderboards(ctx context.Conte
 		}
 		initializer = NewProjectionInitializer(initializer.db, projection)
 	}
+	// 反复核对两组排空边界、投影与持久化进度，防止在恢复依据变化时补建榜单。
 	checkBarrier := func() (map[int32]int64, error) {
 		offsets, err := drainedOffsets(ctx, rt)
 		if err != nil {
@@ -148,6 +149,7 @@ redis.call('HSET',meta,'board_users',participants,'board_revision',revision,'boa
 return 1
 `)
 
+// buildSessionBoard 按场次从 MySQL 汇总个人点赞，构建临时榜单并核验后替换。
 func (initializer *ProjectionInitializer) buildSessionBoard(ctx context.Context, session projectionSession) error {
 	roomID := strconv.FormatUint(session.RoomID, 10)
 	sessionID := strconv.FormatUint(session.SessionID, 10)

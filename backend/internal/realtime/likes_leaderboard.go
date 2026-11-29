@@ -11,6 +11,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/likes"
 )
 
+// BoardRow 定义公开榜单中一名用户的名次、编号、用户名和精确累计数。
 type BoardRow struct {
 	Rank     int    `json:"rank"`
 	UserID   string `json:"user_id"`
@@ -18,11 +19,13 @@ type BoardRow struct {
 	Count    string `json:"count"`
 }
 
+// BoardMe 定义当前用户的本场累计，以及进入前百时的公开名次。
 type BoardMe struct {
 	Count string `json:"count"`
 	Rank  int    `json:"rank,omitempty"`
 }
 
+// BoardResponse 返回指定场次的投影版本、前百榜单与当前用户个人状态。
 type BoardResponse struct {
 	RoomID        string     `json:"room_id"`
 	SessionID     string     `json:"session_id"`
@@ -43,12 +46,14 @@ type publicBoard struct {
 
 var errBoardBusy = errors.New("本场榜单缓存正在读取")
 
+// personalUpdate 保存单个用户的最新累计、版本及需要接收个人推送的本机连接。
 type personalUpdate struct {
 	revision int64
 	count    string
 	clients  map[*connection]struct{}
 }
 
+// readBoard 串行读取场次榜单并补全用户名，按调用用途取得共享缓存或临时快照。
 func (manager *Manager) readBoard(ctx context.Context, view *audience, roomID, sessionID, userID string) (BoardResponse, error) {
 	cache := &publicBoard{}
 	if view != nil {
@@ -89,6 +94,7 @@ func (manager *Manager) readBoard(ctx context.Context, view *audience, roomID, s
 	return answer, nil
 }
 
+// resolveRows 复用已有用户名，批量查询缺失账号后组装带名次的公开榜单。
 func (manager *Manager) resolveRows(ctx context.Context, ranked []likes.RankedUser, previous []BoardRow) ([]BoardRow, error) {
 	names := make(map[string]string, len(previous))
 	for _, row := range previous {
@@ -172,6 +178,7 @@ func boardDelta(old []BoardRow, base string, board BoardResponse) ([]byte, error
 	return encodeFrame("LIKE_BOARD_REFRESH", map[string]string{"room_id": board.RoomID, "session_id": board.SessionID, "projection_epoch": board.Epoch, "revision": board.Revision})
 }
 
+// RunLeaderboard 每秒合并处理公开榜单与个人累计，收到取消信号后退出。
 func (manager *Manager) RunLeaderboard(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -185,12 +192,14 @@ func (manager *Manager) RunLeaderboard(ctx context.Context) {
 	}
 }
 
+// personalSnapshot 保存一次个人推送对应的版本、累计数和固定收件人快照。
 type personalSnapshot struct {
 	revision int64
 	count    string
 	clients  []*connection
 }
 
+// flushLeaderboard 遍历本机活动场次，在点赞可用且未取消时刷新榜单推送。
 func (manager *Manager) flushLeaderboard(ctx context.Context) {
 	for sessionID, view := range manager.roomList() {
 		if ctx.Err() != nil || !manager.available.Load() {
@@ -200,6 +209,7 @@ func (manager *Manager) flushLeaderboard(ctx context.Context) {
 	}
 }
 
+// flushRoomLeaderboard 取走本场待发个人更新，读取公开榜变化并按基础版本生成差量。
 func (manager *Manager) flushRoomLeaderboard(ctx context.Context, sessionID uint64, view *audience) {
 	// 忙场次的待发标记仍留在房间，下一轮再取，定时器可继续处理其他场次。
 	if !view.mu.TryLock() {

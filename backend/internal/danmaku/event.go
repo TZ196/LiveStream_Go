@@ -39,6 +39,7 @@ type Event struct {
 	ServerReceivedAt  int64   `json:"server_received_at,omitempty"`
 }
 
+// Payload 保存发送者用户名快照与用户提交的弹幕原文。
 type Payload struct {
 	Username string `json:"username"`
 	Content  string `json:"content"`
@@ -54,8 +55,10 @@ type Fault struct {
 	RetryAfter int
 }
 
+// Error 返回用于接口提示的弹幕业务错误说明。
 func (fault *Fault) Error() string { return fault.Message }
 
+// failure 按错误码、提示和重试属性创建弹幕业务错误。
 func failure(code, message string, retryable bool) *Fault {
 	return &Fault{Code: code, Message: message, Retryable: retryable, RetryAfter: 1000}
 }
@@ -64,6 +67,7 @@ var ErrConflict = errors.New("弹幕事件身份或内容冲突")
 var ErrBlocked = errors.New("弹幕消费恢复依据不足")
 var ErrInvalidEvent = errors.New("弹幕事件违反持久化约束")
 
+// ValidateText 检查弹幕的 UTF-8 编码、字符数、空白与允许的控制字符。
 func ValidateText(content string) error {
 	if !utf8.ValidString(content) || utf8.RuneCountInString(content) < 1 || utf8.RuneCountInString(content) > 200 || strings.TrimSpace(content) == "" {
 		return failure("INVALID_ARGUMENT", "弹幕须为 1 至 200 个 Unicode 字符，不能全为空白", false)
@@ -100,8 +104,10 @@ func NewRequest(user, room, session, request, content string, now time.Time) (Ev
 	return Event{SchemaVersion: 1, EventID: eventID.String(), EventType: "DANMAKU_SENT", RequestID: request, RequestHash: hex.EncodeToString(sum[:]), RoomID: room, SessionID: session, UserID: user, Timestamp: millis, Payload: Payload{Content: content}}, nil
 }
 
+// Key 生成房间与用户组合键，使同用户同房间消息进入同一 Kafka 分区。
 func (event Event) Key() string { return event.RoomID + ":" + event.UserID }
 
+// KafkaRecord 序列化冻结事件，并按本业务约定设置 Kafka 的 Topic 与分区键。
 func (event Event) KafkaRecord() (*kgo.Record, error) {
 	value, err := json.Marshal(event)
 	if err != nil {
@@ -110,6 +116,7 @@ func (event Event) KafkaRecord() (*kgo.Record, error) {
 	return &kgo.Record{Topic: Topic, Key: []byte(event.Key()), Value: value, Timestamp: time.Now()}, nil
 }
 
+// Record 将已解码事件与 Topic 身份、分区、下一条位置及接收时间放在一起。
 type Record struct {
 	Event      Event
 	TopicID    string
