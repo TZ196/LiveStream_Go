@@ -1,6 +1,6 @@
 # LiveStream 当前状态
 
-更新于 2026 年 11 月 30 日。`fix/backend-timeout-boundaries` 在 `43dcabc` 基础上补齐超时等待与退出边界，尚未合并 main；原工作区未提交修改保留。本轮仅在隔离数据库执行既有 V1～V9。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
+更新于 2026 年 11 月 30 日。本轮在 `43dcabc` 基础上补齐超时等待与退出边界，交付分支为 `fix/backend-timeout-boundaries`；原工作区未提交修改保留。本轮仅在隔离数据库执行既有 V1～V9。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
 
 ## 当前进度
 
@@ -44,4 +44,4 @@
 
 ## 下一步
 
-原开发库仍为 V8，运行任务分支前按 [运行说明](deployment.md) 核对并处理迁移版本。待审阅本轮任务分支，再按 [开发计划](development-plan.md) 补点赞异常隔离、弹幕首次提交恢复边界与最近缓存故障验证；连接容量和热门房间广播以实际测量为依据。
+原开发库仍为 V8，运行当前版本前按 [运行说明](deployment.md) 核对并处理迁移版本。下一步按 [开发计划](development-plan.md) 补点赞异常隔离、弹幕首次提交恢复边界与最近缓存故障验证；连接容量和热门房间广播以实际测量为依据。
