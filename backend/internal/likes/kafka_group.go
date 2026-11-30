@@ -24,12 +24,12 @@ func OpenConsumerGroup(ctx context.Context, brokers []string, name string, size 
 	for i := 0; i < size; i++ {
 		member, err := NewConsumer(ctx, brokers, name)
 		if err != nil {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, err
 		}
 		group.members = append(group.members, member)
 		if member.TopicID() != group.members[0].TopicID() {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, errors.New("创建消费组期间 Topic 身份改变")
 		}
 	}
@@ -51,24 +51,24 @@ func OpenConsumerGroup(ctx context.Context, brokers []string, name string, size 
 				}
 			}
 			if rangeErr != nil {
-				group.Close()
+				_ = group.CloseContext(ctx)
 				return nil, rangeErr
 			}
 			err = validate(ctx, first.TopicID(), offsets)
 			if err == nil {
 				return group, nil
 			}
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, fmt.Errorf("消费组 %s 恢复检查: %w", name, err)
 		}
 		// 新 Broker 的组协调器可能晚于 Topic 就绪，只在启动预算内重试临时错误。
 		if !kerr.IsRetriable(err) {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
@@ -84,9 +84,11 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	var cause error
 	for _, member := range group.members {
 		wg.Add(1)
+		// 各成员并行处理自己的分区，任一错误通过共享取消信号停止同组拉取。
 		go func() {
 			defer wg.Done()
 			if err := member.Run(groupCtx, process); err != nil {
+				// 同组并发错误只登记首个原因，避免重复写入退出结果。
 				first.Do(func() {
 					cause = err
 					cancel()
@@ -98,9 +100,18 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	return cause
 }
 
-// Close 在全组退出后释放各成员及其分区所有权。
+// Close 供维护任务关闭组资源；常驻进程传入共享退出预算。
 func (group *ConsumerGroup) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = group.CloseContext(ctx)
+}
+
+// CloseContext 顺序释放组内成员，所有成员消耗同一个剩余预算。
+func (group *ConsumerGroup) CloseContext(ctx context.Context) error {
+	var result error
 	for _, member := range group.members {
-		member.Close()
+		result = errors.Join(result, member.CloseContext(ctx))
 	}
+	return result
 }

@@ -21,11 +21,11 @@ func (manager *Manager) roomState(ctx context.Context, roomID, sessionID uint64,
 				count, revision, epoch = snapshot.Count, snapshot.Revision, current.epoch
 			}
 		}
-		cancel()
 		if err != nil {
 			ready = false
-			manager.SetAvailable(false)
+			manager.projectionReadFailed(check, err)
 		}
+		cancel()
 	}
 	service := manager.danmaku.Load()
 	enabled := service != nil

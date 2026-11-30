@@ -12,12 +12,14 @@ import (
 // EnableDanmaku 在启动监听前挂接弹幕能力；实际业务由弹幕 Service 负责。
 func (manager *Manager) EnableDanmaku(service *danmaku.Service) { manager.danmaku.Store(service) }
 
+// receiveDanmaku 解析连接提交的弹幕原文，调用业务服务并给发送者返回接受或错误结果。
 func (manager *Manager) receiveDanmaku(client *connection, proof ticket, input frame) {
 	service := manager.danmaku.Load()
 	if service == nil {
 		manager.danmakuError(client, input.RequestID, &danmaku.Fault{Code: "CAPABILITY_NOT_ENABLED", Message: "弹幕功能尚未启用"})
 		return
 	}
+	// data 只接收用户原文，发送者身份由已验证的观看票据确定。
 	var data struct {
 		Content string `json:"content"`
 	}
@@ -41,6 +43,7 @@ func (manager *Manager) receiveDanmaku(client *connection, proof ticket, input f
 	client.enqueue(raw)
 }
 
+// danmakuError 将确定拒绝或待核对结果编码成发送者专属的 WebSocket 错误帧。
 func (manager *Manager) danmakuError(client *connection, request string, fault *danmaku.Fault) {
 	outcome := "rejected"
 	if fault.Pending {
@@ -52,6 +55,7 @@ func (manager *Manager) danmakuError(client *connection, request string, fault *
 	client.enqueue(raw)
 }
 
+// DanmakuState 返回弹幕能力的禁用、就绪或暂不可用状态。
 func (manager *Manager) DanmakuState() string {
 	service := manager.danmaku.Load()
 	if service == nil {

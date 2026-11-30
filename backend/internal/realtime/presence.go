@@ -10,6 +10,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// roomMember 将当前有效观看归属与本机连接、场次和观众对象关联起来。
 type roomMember struct {
 	owner     ownershipRecord
 	sessionID uint64
@@ -18,18 +19,21 @@ type roomMember struct {
 }
 
 // ConfigureOwnership 在 API 开始监听前设置归属仓库和实际连接配额。
-func (m *Manager) ConfigureOwnership(client *redis.Client, connectionLimit int) {
+func (m *Manager) ConfigureOwnership(client *redis.Client, connectionLimit int, joinTimeout time.Duration) {
 	m.ownership = &ownershipStore{redis: client}
 	m.connectionLimit = connectionLimit
+	m.joinTimeout = joinTimeout
 }
 
 // reserveConnection 和停机共用准入锁。名额从握手开始保留到读写协程退出。
-func (m *Manager) reserveConnection(userID string) int {
-	m.admission.RLock()
-	defer m.admission.RUnlock()
+func (m *Manager) reserveConnection(ctx context.Context, userID string) int {
+	if err := m.beginRoomRead(ctx); err != nil {
+		return 503
+	}
+	defer m.endRoomRead()
 	m.presenceMu.Lock()
 	defer m.presenceMu.Unlock()
-	if m.stopping || m.ownership == nil || m.heldConnections >= m.connectionLimit {
+	if m.stopping.Load() || m.ownership == nil || m.heldConnections >= m.connectionLimit {
 		return 503
 	}
 	if _, pending := m.handshakes[userID]; pending {
@@ -41,12 +45,14 @@ func (m *Manager) reserveConnection(userID string) int {
 	return 0
 }
 
+// endHandshake 释放指定账号的并发握手标记，实际连接继续占用总配额。
 func (m *Manager) endHandshake(userID string) {
 	m.presenceMu.Lock()
 	delete(m.handshakes, userID)
 	m.presenceMu.Unlock()
 }
 
+// freeConnection 在握手失败或连接读写收尾后归还一个实际连接名额。
 func (m *Manager) freeConnection() {
 	m.presenceMu.Lock()
 	m.heldConnections--
@@ -78,12 +84,14 @@ func (m *Manager) activate(roomID, sessionID uint64, owner ownershipRecord, clie
 	return member
 }
 
+// deactivate 串行停用一个成员，并从本机有效人数和连接集合中移除。
 func (m *Manager) deactivate(member *roomMember, reason string) {
 	m.presenceMu.Lock()
 	defer m.presenceMu.Unlock()
 	m.deactivateLocked(member, reason)
 }
 
+// deactivateLocked 核对当前成员仍是本连接后移除，调用方须持有人数锁。
 func (m *Manager) deactivateLocked(member *roomMember, reason string) {
 	if m.members[member.owner.UserID] != member {
 		return
@@ -94,12 +102,14 @@ func (m *Manager) deactivateLocked(member *roomMember, reason string) {
 	m.markOnlineChanged(member.view)
 }
 
+// markOnlineChanged 推进本机人数版本，并将该场次标记为下轮需要合并推送。
 func (m *Manager) markOnlineChanged(view *audience) {
 	m.onlineRevision++
 	view.onlineRevision = m.onlineRevision
 	view.onlineDirty = true
 }
 
+// onlineSnapshot 定义本机场次的有效观看数、实例编号和人数版本。
 type onlineSnapshot struct {
 	RoomID     string `json:"room_id"`
 	SessionID  any    `json:"session_id"`
@@ -108,12 +118,14 @@ type onlineSnapshot struct {
 	Revision   string `json:"presence_revision"`
 }
 
+// online 取得人数锁后读取指定房间当前场次的在线快照。
 func (m *Manager) online(roomID, sessionID uint64) onlineSnapshot {
 	m.presenceMu.Lock()
 	defer m.presenceMu.Unlock()
 	return m.onlineLocked(roomID, sessionID, m.lookup(sessionID))
 }
 
+// onlineLocked 在人数锁保护下读取场次中的有效账号数及相应版本。
 func (m *Manager) onlineLocked(roomID, sessionID uint64, view *audience) onlineSnapshot {
 	snapshot := onlineSnapshot{RoomID: strconv.FormatUint(roomID, 10), InstanceID: m.instanceID, Revision: strconv.FormatUint(m.onlineRevision, 10)}
 	if sessionID != 0 {
@@ -128,7 +140,9 @@ func (m *Manager) onlineLocked(roomID, sessionID uint64, view *audience) onlineS
 	return snapshot
 }
 
+// flushOnline 清理已失效成员，取得待发人数快照后向各场次连接合并推送。
 func (m *Manager) flushOnline() {
+	// update 将一次人数快照与固定收件人列表绑定，供释放人数锁后推送。
 	type update struct {
 		snapshot onlineSnapshot
 		clients  []*connection
@@ -167,7 +181,9 @@ func (m *Manager) flushOnline() {
 // RunPresence 合并人数更新。续期和通知各有一个进程级循环，Redis 等待不占用人数推送。
 func (m *Manager) RunPresence(ctx context.Context) {
 	var background sync.WaitGroup
+	// 替换通知独立监听，Redis 等待期间人数推送仍可继续。
 	background.Go(func() { m.listenReplacements(ctx) })
+	// 租约续期独立定时运行，与通知监听共同受父上下文取消控制。
 	background.Go(func() { m.runRenewal(ctx) })
 	defer background.Wait()
 	online := time.NewTicker(time.Second)
@@ -182,6 +198,7 @@ func (m *Manager) RunPresence(ctx context.Context) {
 	}
 }
 
+// runRenewal 按租约维护间隔续期当前有效连接，父上下文取消后退出。
 func (m *Manager) runRenewal(ctx context.Context) {
 	ticker := time.NewTicker(ownerRenewInterval)
 	defer ticker.Stop()
@@ -195,6 +212,7 @@ func (m *Manager) runRenewal(ctx context.Context) {
 	}
 }
 
+// listenReplacements 订阅本实例的替换通知，核对完整旧归属后关闭对应连接。
 func (m *Manager) listenReplacements(ctx context.Context) {
 	pubsub := m.ownership.redis.Subscribe(ctx, replaceChannel(m.instanceID))
 	defer pubsub.Close()
@@ -221,6 +239,7 @@ func (m *Manager) listenReplacements(ctx context.Context) {
 	}
 }
 
+// renewConnections 复制当前成员快照并分批续租，使 Redis 等待期间可继续处理人数变化。
 func (m *Manager) renewConnections(parent context.Context) {
 	m.presenceMu.Lock()
 	members := make([]*roomMember, 0, len(m.members))
@@ -235,6 +254,7 @@ func (m *Manager) renewConnections(parent context.Context) {
 	}
 }
 
+// renewBatch 批量条件续租，确认成功才延长本地租期，失去归属时停用对应成员。
 func (m *Manager) renewBatch(parent context.Context, members []*roomMember) bool {
 	ctx, cancel := context.WithTimeout(parent, ownerRedisTimeout)
 	defer cancel()

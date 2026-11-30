@@ -28,6 +28,7 @@ type LikeEvent struct {
 	Payload       LikePayload `json:"payload"`
 }
 
+// LikePayload 保存批量点赞次数，旧版事件通过解码逻辑兼容为单次点击。
 type LikePayload struct {
 	Count int64 `json:"count,omitempty"`
 }
@@ -72,6 +73,7 @@ func NewLikeBatch(userID, roomID, sessionID, requestID string, count int64, now 
 	return buildLikeEvent(userID, roomID, sessionID, requestID, 2, count, now)
 }
 
+// buildLikeEvent 校验业务编号、请求时间和批次数，派生稳定事件编号与内容指纹。
 func buildLikeEvent(userID, roomID, sessionID, requestID string, version int, count int64, now time.Time) (LikeEvent, error) {
 	for _, value := range []string{userID, roomID, sessionID} {
 		number, err := strconv.ParseUint(value, 10, 64)

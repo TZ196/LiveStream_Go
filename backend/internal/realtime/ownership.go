@@ -57,15 +57,21 @@ type ownershipRecord struct {
 	Active       bool   `json:"active"`
 }
 
+// watchIntent 保存票据签发时的进入方式、观看编号及预期旧连接，用于防止迟到接管。
 type watchIntent struct {
 	mode, watchID, expectedWatch, expectedConnection, runID string
 }
 
+// ownershipStore 使用 Redis Lua 管理账号的全局观看归属和短期租约。
 type ownershipStore struct{ redis *redis.Client }
 
-func ownerKey(userID string) string           { return "ws:owner:{" + userID + "}" }
+// ownerKey 生成指定账号唯一的 Redis 连接归属键。
+func ownerKey(userID string) string { return "ws:owner:{" + userID + "}" }
+
+// replaceChannel 生成发送给指定 API 实例的旧连接替换通知频道。
 func replaceChannel(instanceID string) string { return "ws:replace:" + instanceID }
 
+// inspect 同时读取 Redis 运行身份与账号归属，过滤从旧进程恢复出的过期身份。
 func (s *ownershipStore) inspect(parent context.Context, userID string) (ownershipRecord, string, error) {
 	ctx, cancel := context.WithTimeout(parent, ownerRedisTimeout)
 	defer cancel()
@@ -143,6 +149,7 @@ func (m *Manager) IssueTicket(ctx context.Context, identity user.Identity, roomI
 	return encoded, expires, watchID, err
 }
 
+// claim 原子登记本次观看，调用超时时按本次连接编号核对是否已接管成功。
 func (s *ownershipStore) claim(parent context.Context, next ownershipRecord, proof ticket) (ownershipRecord, ownershipRecord, time.Time, error) {
 	started := time.Now()
 	deadline := started.Add(ownerLease)
@@ -183,14 +190,19 @@ func (s *ownershipStore) claim(parent context.Context, next ownershipRecord, pro
 	return current, previous, deadline, nil
 }
 
-func (s *ownershipStore) release(owner ownershipRecord) {
-	ctx, cancel := context.WithTimeout(context.Background(), ownerRedisTimeout)
+// release 条件释放本连接的有效归属，保留短期观看凭据供普通掉线恢复。
+func (s *ownershipStore) release(parent context.Context, owner ownershipRecord) {
+	if parent.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, ownerRedisTimeout)
 	defer cancel()
 	// 失败时靠原租约过期回收，清理路径不会为失联的 Redis 长时间占住名额。
 	_ = releaseOwner.Run(ctx, s.redis, []string{ownerKey(owner.UserID)}, owner.RunID,
 		owner.InstanceID, owner.ConnectionID, owner.Generation, ownerLease.Milliseconds()).Err()
 }
 
+// notifyReplacement 向旧归属实例发布指定连接的替换通知，通知失败由租约续期兜底。
 func (s *ownershipStore) notifyReplacement(parent context.Context, previous ownershipRecord) {
 	if !previous.Active {
 		return

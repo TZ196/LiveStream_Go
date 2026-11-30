@@ -19,6 +19,7 @@ func (s *Server) EnableDanmakuHistory(repository *danmaku.Repository) {
 // EnableDanmakuRecent 提供只读取 Redis 的最近弹幕。
 func (s *Server) EnableDanmakuRecent(store *danmaku.RecentStore, recovery *danmaku.RecentRecovery) {
 	limiter := &recentQueryLimiter{counts: make(map[uint64]int)}
+	// 最近查询在身份校验后执行用户限频，再读取缓存或触发受限回填。
 	s.Hertz.GET("/api/v1/rooms/:id/danmaku/recent", s.businessRequest, s.authenticate, func(ctx context.Context, c *app.RequestContext) {
 		value, _ := c.Get("identity")
 		identity, ok := value.(user.Identity)
@@ -37,6 +38,7 @@ func (s *Server) EnableDanmakuRecent(store *danmaku.RecentStore, recovery *danma
 		}
 		args := c.QueryArgs()
 		invalid := false
+		// 遍历近期查询参数，拒绝协议未定义的字段或重复参数。
 		args.VisitAll(func(key, value []byte) {
 			if (string(key) != "cursor" && string(key) != "session_id") || len(value) == 0 || len(args.PeekAll(string(key))) != 1 {
 				invalid = true
@@ -73,6 +75,7 @@ func (s *Server) EnableDanmakuRecent(store *danmaku.RecentStore, recovery *danma
 	})
 }
 
+// danmakuHistory 校验房间、场次与分页参数，再查询 MySQL 中已经持久化的弹幕。
 func (s *Server) danmakuHistory(ctx context.Context, c *app.RequestContext) {
 	roomID, ok := readRoomID(c)
 	if !ok {
@@ -84,6 +87,7 @@ func (s *Server) danmakuHistory(ctx context.Context, c *app.RequestContext) {
 	}
 	query := c.QueryArgs()
 	invalid := false
+	// 遍历历史查询参数，拒绝协议未定义的字段或重复参数。
 	query.VisitAll(func(key, value []byte) {
 		name := string(key)
 		if name != "session_id" && name != "limit" && name != "cursor" {

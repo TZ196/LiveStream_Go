@@ -3,6 +3,7 @@ package realtime
 import (
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,13 +33,16 @@ type deliveryMetrics struct {
 	probes           *prometheus.CounterVec
 }
 
+// newDeliveryMetrics 建立本实例点赞投影、内存同步、分发、连接关闭与延迟采样指标。
 func newDeliveryMetrics(m *Manager) *deliveryMetrics {
 	r := prometheus.NewRegistry()
 	f := promauto.With(r)
 	buckets := []float64{.000001, .00001, .0001, .0005, .001, .0025, .005, .01, .025, .05, .1, .15, .19, .2, .225, .25, .4, .5, 1, 2, 5, 10, 30, 60}
+	// 为本实例各处理阶段构造统一延迟桶的直方图选项。
 	hist := func(name, help string) prometheus.HistogramOpts {
 		return prometheus.HistogramOpts{Namespace: "livestream", Name: name, Help: help, Buckets: buckets}
 	}
+	// 按给定结果维度创建并注册计数器，保持指标标签数量有界。
 	results := func(name, help, label string) *prometheus.CounterVec {
 		return f.NewCounterVec(prometheus.CounterOpts{Namespace: "livestream", Name: name, Help: help}, []string{label})
 	}
@@ -62,6 +66,7 @@ func newDeliveryMetrics(m *Manager) *deliveryMetrics {
 	}
 	for _, kind := range []string{"likes", "board"} {
 		var lastLog atomic.Int64
+		// 抓取指标时按更新类型读取最老待发时间，避免等待房间业务锁。
 		f.NewGaugeFunc(prometheus.GaugeOpts{Namespace: "livestream", Name: "oldest_pending_seconds", Help: "Age of the oldest outstanding room update at scrape time.", ConstLabels: prometheus.Labels{"kind": kind}}, func() float64 {
 			var oldest *time.Time
 			var session, room uint64
@@ -102,12 +107,18 @@ func newDeliveryMetrics(m *Manager) *deliveryMetrics {
 
 // MetricsHandler 输出本实例的指标。抓取待发年龄只读时间戳，即使场次锁忙也能观察积压。
 func (m *Manager) MetricsHandler() http.Handler {
+	var once sync.Once
+	var handler http.Handler
+	// 业务依赖在监听前全部组装；首次抓取冻结注册表，后续请求共享同一并发配额。
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		registries := prometheus.Gatherers{m.metrics.registry}
-		if service := m.danmaku.Load(); service != nil {
-			registries = append(registries, service.Metrics.Registry)
-		}
-		promhttp.HandlerFor(registries, promhttp.HandlerOpts{}).ServeHTTP(writer, request)
+		once.Do(func() {
+			registries := prometheus.Gatherers{m.metrics.registry}
+			if service := m.danmaku.Load(); service != nil {
+				registries = append(registries, service.Metrics.Registry)
+			}
+			handler = promhttp.HandlerFor(registries, promhttp.HandlerOpts{Timeout: time.Second, MaxRequestsInFlight: 2})
+		})
+		handler.ServeHTTP(writer, request)
 	})
 }
 

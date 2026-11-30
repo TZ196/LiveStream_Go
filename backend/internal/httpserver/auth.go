@@ -15,17 +15,20 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 )
 
+// credentialsRequest 接收注册或登录 JSON 中的用户名与密码。
 type credentialsRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
 
+// userResponse 定义 HTTP 响应中允许公开的用户编号、用户名和创建时间。
 type userResponse struct {
 	ID        string `json:"id"`
 	Username  string `json:"username"`
 	CreatedAt string `json:"created_at"`
 }
 
+// publicUser 将数据库用户记录转换成只包含公开字段的 HTTP 响应。
 func publicUser(account user.User) userResponse {
 	return userResponse{
 		ID: strconv.FormatUint(account.ID, 10), Username: account.Username,
@@ -33,6 +36,7 @@ func publicUser(account user.User) userResponse {
 	}
 }
 
+// readCredentials 检查内容类型和 JSON 字段，将合法账号请求解析成输入结构。
 func readCredentials(c *app.RequestContext) (credentialsRequest, bool) {
 	var input credentialsRequest
 	mediaType, params, err := mime.ParseMediaType(string(c.Request.Header.ContentType()))
@@ -63,6 +67,7 @@ func readCredentials(c *app.RequestContext) (credentialsRequest, bool) {
 	return input, true
 }
 
+// register 解析注册输入并调用用户服务，成功后返回新账号的公开信息。
 func (s *Server) register(ctx context.Context, c *app.RequestContext) {
 	input, ok := readCredentials(c)
 	if !ok {
@@ -76,6 +81,7 @@ func (s *Server) register(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 201, publicUser(account))
 }
 
+// login 校验账号密码后签发 JWT，返回凭证、有效期和用户公开信息。
 func (s *Server) login(ctx context.Context, c *app.RequestContext) {
 	input, ok := readCredentials(c)
 	if !ok {
@@ -91,6 +97,7 @@ func (s *Server) login(ctx context.Context, c *app.RequestContext) {
 		s.userError(ctx, c, err)
 		return
 	}
+	// 登录成功响应包含凭证、携带方式、有效时长和公开用户信息。
 	response := struct {
 		AccessToken string       `json:"access_token"`
 		TokenType   string       `json:"token_type"`
@@ -100,6 +107,7 @@ func (s *Server) login(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, response)
 }
 
+// authenticate 校验 Authorization 中的 Bearer 凭证，将可信身份交给后续处理函数。
 func (s *Server) authenticate(ctx context.Context, c *app.RequestContext) {
 	headers := c.Request.Header.PeekAll("Authorization")
 	if len(headers) != 1 {
@@ -124,6 +132,7 @@ func (s *Server) authenticate(ctx context.Context, c *app.RequestContext) {
 	c.Next(ctx)
 }
 
+// currentUser 从已验证身份取得用户编号，查询并返回当前账号的公开资料。
 func (s *Server) currentUser(ctx context.Context, c *app.RequestContext) {
 	if c.QueryArgs().Len() != 0 || len(c.Request.Body()) != 0 {
 		writeAPIError(c, 400, "INVALID_ARGUMENT", "当前用户接口不接受用户 ID 或请求体", false)
@@ -143,6 +152,7 @@ func (s *Server) currentUser(ctx context.Context, c *app.RequestContext) {
 	writeData(c, 200, publicUser(account))
 }
 
+// userError 把账号业务错误映射成统一的 HTTP 状态、重试提示与诊断日志。
 func (s *Server) userError(ctx context.Context, c *app.RequestContext, err error) {
 	switch {
 	case errors.Is(err, user.ErrInvalidUsername), errors.Is(err, user.ErrInvalidPassword):

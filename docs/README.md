@@ -52,6 +52,7 @@
 - [点赞 Redis 正常重启与异常恢复](verification/reports/like-recovery.md)
 - [弹幕、AC 审核与双业务隔离](verification/reports/danmaku.md)
 - [最近弹幕缓存与服务端时间](verification/reports/recent-danmaku.md)
+- [后端超时边界、退出验证与面试回答](verification/reports/backend-timeouts.md)
 
 ## 维护约定
 

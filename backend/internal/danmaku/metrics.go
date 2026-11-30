@@ -2,6 +2,7 @@ package danmaku
 
 import "github.com/prometheus/client_golang/prometheus"
 
+// Metrics 保存弹幕准入、审核、发布、分发和消费进度的独立指标集合。
 type Metrics struct {
 	Registry       *prometheus.Registry
 	Review         prometheus.Histogram
@@ -17,6 +18,7 @@ type Metrics struct {
 	Failures       *prometheus.CounterVec
 }
 
+// NewMetrics 创建并注册弹幕直方图、处理结果计数和分区积压指标。
 func NewMetrics() *Metrics {
 	metrics := &Metrics{Registry: prometheus.NewRegistry()}
 	// 桶仅为观测配置，不代表性能承诺；每项分别保留原始观测值。

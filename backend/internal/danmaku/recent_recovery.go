@@ -26,10 +26,13 @@ type RecentRecovery struct {
 	stopped    bool
 	running    map[string]bool
 	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	closed     chan struct{}
 }
 
+// NewRecentRecovery 使用父上下文建立回填管理器，限制不同场次的并发恢复数量。
 func NewRecentRecovery(ctx context.Context, store *RecentStore, repository *Repository, brokers []string) *RecentRecovery {
-	return &RecentRecovery{ctx: ctx, store: store, repository: repository, brokers: brokers, slots: make(chan struct{}, 4), running: make(map[string]bool)}
+	return &RecentRecovery{ctx: ctx, store: store, repository: repository, brokers: brokers, slots: make(chan struct{}, 4), running: make(map[string]bool), closed: make(chan struct{})}
 }
 
 // Trigger 合并本进程内重复请求，后台任务受 API 生命周期约束。
@@ -49,8 +52,10 @@ func (recovery *RecentRecovery) Trigger(room, session string) {
 	recovery.running[key] = true
 	recovery.wg.Add(1)
 	recovery.mu.Unlock()
+	// 每场回填使用独立期限，结束后释放本机合并标记和并发名额。
 	go func() {
 		defer recovery.wg.Done()
+		// 所有返回路径都在同一把锁内移除任务标记并归还恢复名额。
 		defer func() { recovery.mu.Lock(); delete(recovery.running, key); <-recovery.slots; recovery.mu.Unlock() }()
 		ctx, cancel := context.WithTimeout(recovery.ctx, 45*time.Second)
 		defer cancel()
@@ -60,11 +65,27 @@ func (recovery *RecentRecovery) Trigger(room, session string) {
 	}()
 }
 
+// Close 供独立调用收尾；进程关闭使用共享预算的 CloseContext。
 func (recovery *RecentRecovery) Close() {
-	recovery.mu.Lock()
-	recovery.stopped = true
-	recovery.mu.Unlock()
-	recovery.wg.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	_ = recovery.CloseContext(ctx)
+}
+
+// CloseContext 先禁止新 Add，再观察已有任务真实结束；超时不释放它们仍使用的客户端。
+func (recovery *RecentRecovery) CloseContext(ctx context.Context) error {
+	recovery.closeOnce.Do(func() {
+		recovery.mu.Lock()
+		recovery.stopped = true
+		recovery.mu.Unlock()
+		go func() { recovery.wg.Wait(); close(recovery.closed) }()
+	})
+	select {
+	case <-recovery.closed:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("recent recovery tasks=%d: %w", len(recovery.slots), ctx.Err())
+	}
 }
 
 //go:embed lua/recent_finish.lua
@@ -95,8 +116,13 @@ func (recovery *RecentRecovery) Recover(ctx context.Context, room, session strin
 	if !acquired {
 		return ErrCacheWarming
 	}
+	// 返回时仅清理仍属于本令牌的恢复锁和临时集合。
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		// 取消后由原 TTL 回收，清理不能重新申请独立预算拖长回填或进程退出。
+		if ctx.Err() != nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		_ = releaseRecentRecovery.Run(cleanup, recovery.store.client, []string{lock, temp}, token).Err()
 	}()
@@ -128,7 +154,8 @@ func (recovery *RecentRecovery) Recover(ctx context.Context, room, session strin
 	if err != nil {
 		return err
 	}
-	defer consumer.Close()
+	// 元数据客户端不处理业务；其关闭同样只消耗回填剩余时间。
+	defer func() { _ = consumer.CloseContext(ctx) }()
 	targets, err := consumer.logOffsets(ctx, -1)
 	if err != nil {
 		return err
@@ -173,6 +200,7 @@ func (recovery *RecentRecovery) Recover(ctx context.Context, room, session strin
 			values = append(values, redis.Z{Score: float64(score), Member: string(raw)})
 			lastID = row.ID
 		}
+		// 每批同时追加临时缓存、裁剪容量并续期临时键。
 		_, err = recovery.store.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.ZAddNX(ctx, temp, values...)
 			pipe.ZRemRangeByRank(ctx, temp, 0, -int64(recentMaxItems)-1)
@@ -216,6 +244,7 @@ func (repository *Repository) RecentCheckpointReady(ctx context.Context, room, t
 		if target <= 0 {
 			continue
 		}
+		// rows 接收指定分区的持久化下一条位置，用于判断回填边界是否已覆盖。
 		var rows []struct{ NextOffset int64 }
 		err := repository.db.WithContext(ctx).Table("worker_checkpoints").Select("next_offset").Where("consumer_group = ? AND topic_id = ? AND partition_id = ?", PersistenceGroup, topic, partition).Limit(1).Find(&rows).Error
 		if err != nil {
@@ -235,9 +264,11 @@ func (repository *Repository) RecentCheckpointReady(ctx context.Context, room, t
 	return true, nil
 }
 
+// hasOpenFailedRecentEvent 分页检查恢复边界之前的未解决隔离记录，判断是否影响指定房间。
 func (repository *Repository) hasOpenFailedRecentEvent(ctx context.Context, room, topic string, partition int32, target int64) (bool, error) {
 	lastOffset := int64(-1)
 	for {
+		// failures 分批接收未解决隔离记录的原文和截断状态，以核对房间影响。
 		var failures []struct {
 			RecordOffset int64
 			RawPayload   []byte
@@ -268,10 +299,12 @@ func (repository *Repository) hasOpenFailedRecentEvent(ctx context.Context, room
 	}
 }
 
+// failedPayloadRoom 从未截断且可解码的异常正文提取房间编号，供回填完整性核对。
 func failedPayloadRoom(raw []byte, truncated bool) string {
 	if truncated {
 		return ""
 	}
+	// payload 只读取异常原文中的房间编号，供判断未解决记录是否影响本房。
 	var payload struct {
 		RoomID string `json:"room_id"`
 	}

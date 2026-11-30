@@ -19,6 +19,7 @@ type ProjectionInitializer struct {
 	projection *ProjectionRepository
 }
 
+// projectionSession 记录某个投影版本中场次的房间归属与初始化状态。
 type projectionSession struct {
 	Epoch     string `gorm:"primaryKey"`
 	SessionID uint64 `gorm:"primaryKey"`
@@ -50,6 +51,7 @@ func (initializer *ProjectionInitializer) Ensure(ctx context.Context, event Like
 
 // EnsureSession 由已校验场次的读入口和消费者共享，首赞前也能返回真实的空榜。
 func (initializer *ProjectionInitializer) EnsureSession(ctx context.Context, roomID, sessionID uint64) error {
+	// 场次初始化标记在行锁事务内核对，防止并发重复创建或掩盖旧投影丢失。
 	return initializer.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		row := projectionSession{Epoch: initializer.projection.epoch, SessionID: sessionID, RoomID: roomID, Status: "INITIALIZING"}
 		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
@@ -90,6 +92,7 @@ func (initializer *ProjectionInitializer) ValidateProjectionStartup(ctx context.
 	return initializer.validateProjectionStartup(ctx, topicID, committed, false)
 }
 
+// validateProjectionStartup 核对场次初始化标记、Redis 投影结构与实时组提交位置的恢复关系。
 func (initializer *ProjectionInitializer) validateProjectionStartup(ctx context.Context, topicID string, committed map[int32]int64, backfill bool) error {
 	prefix := "ls:v1:projection:" + initializer.projection.epoch + ":"
 	var existing int64
@@ -132,6 +135,7 @@ func (initializer *ProjectionInitializer) validateProjectionStartup(ctx context.
 	if !strings.HasPrefix(identity, topicID+":") {
 		return fmt.Errorf("%w: Kafka Topic 身份改变", ErrRecoveryBlocked)
 	}
+	// sessions 接收当前投影版本下所有已初始化场次及其归属。
 	var sessions []struct {
 		SessionID uint64
 		RoomID    uint64
@@ -211,6 +215,7 @@ func (initializer *ProjectionInitializer) validateSession(ctx context.Context, r
 			}
 			total += clicks
 			top = append(top, RankedUser{UserID: user, Count: count})
+			// 次数降序、用户编号升序排列，用相同业务规则核对 Redis 前百榜。
 			sort.Slice(top, func(i, j int) bool {
 				left, _ := strconv.ParseInt(top[i].Count, 10, 64)
 				right, _ := strconv.ParseInt(top[j].Count, 10, 64)

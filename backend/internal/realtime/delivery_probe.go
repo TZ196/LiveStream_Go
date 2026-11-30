@@ -13,6 +13,7 @@ type deliveryProbe struct {
 	lastIssued time.Time // 只由该连接的写协程访问
 }
 
+// stampSample 按采样间隔给点赞更新附加服务端发送时间，记录等待回执的起点。
 func (c *connection) stampSample(msg *outbound) []byte {
 	p := c.probe
 	now := time.Now()
@@ -30,6 +31,7 @@ func (c *connection) stampSample(msg *outbound) []byte {
 	return data
 }
 
+// expireProbe 在超时或连接结束时清理未回执的样本，累计未回答指标。
 func (c *connection) expireProbe(now time.Time, closing bool) {
 	p := c.probe.pending.Load()
 	if p != nil && (closing || now.Sub(*p) > 15*time.Second) && c.probe.pending.CompareAndSwap(p, nil) {
@@ -47,6 +49,7 @@ func (c *connection) handleDeliveryControl(input frame, lastPing *time.Time) {
 		if now.Sub(*lastPing) < 5*time.Second {
 			return
 		}
+		// ping 接收浏览器发来的探测编号，Pong 会回传该编号并附带服务端时间。
 		var ping struct {
 			Nonce string `json:"nonce"`
 		}
@@ -59,6 +62,7 @@ func (c *connection) handleDeliveryControl(input frame, lastPing *time.Time) {
 		c.enqueue(pong)
 		return
 	}
+	// receipt 接收采样帧回执与浏览器估计的接收时间和时钟误差。
 	var receipt struct {
 		Sent        int64  `json:"server_sent_at_ms"`
 		Received    *int64 `json:"received_at_ms"`

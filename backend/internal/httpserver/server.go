@@ -43,7 +43,7 @@ type Server struct {
 	state atomic.Int32
 }
 
-// New 使用已校验的配置组装 HTTP 服务；开始监听由入口调用 Spin 完成。
+// New 使用已校验的配置组装 HTTP 服务；入口通过 Run 和 Shutdown 协调监听与退出。
 func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Service, rooms *room.Service, tokens *user.Tokens) *Server {
 	hertzServer := server.New(
 		server.WithHostPorts(cfg.HTTPAddr),
@@ -54,6 +54,8 @@ func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Servic
 		// 当前只接收小型 JSON 请求，限制业务请求占用的内存和读等待。
 		server.WithMaxRequestBodySize(8*1024),
 		server.WithReadTimeout(5*time.Second),
+		// 标准传输的空闲默认值不会随 WithReadTimeout 改变，显式限制 Keep-Alive 等待。
+		server.WithIdleTimeout(5*time.Second),
 	)
 	apiServer := &Server{
 		Hertz:  hertzServer,
@@ -66,7 +68,7 @@ func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Servic
 	}
 
 	// 中间件记录每次请求；两个探针分别报告存活和就绪状态。
-	hertzServer.Use(apiServer.accessLog)
+	hertzServer.Use(ResponseDeadline, apiServer.accessLog)
 	hertzServer.GET("/healthz", health)
 	hertzServer.GET("/readyz", apiServer.readiness)
 	api := hertzServer.Group("/api/v1", apiServer.businessRequest)
@@ -94,6 +96,7 @@ func (s *Server) MarkStopping() {
 	s.state.Store(stateStopping)
 }
 
+// healthResponse 定义进程存活探针的状态响应。
 type healthResponse struct {
 	Status string `json:"status"`
 }
@@ -105,6 +108,7 @@ func health(_ context.Context, c *app.RequestContext) {
 	c.JSON(consts.StatusOK, response)
 }
 
+// readinessResponse 返回 HTTP 就绪、MySQL 依赖及各互动业务的独立状态。
 type readinessResponse struct {
 	Status       string            `json:"status"`
 	Stage        string            `json:"stage"`

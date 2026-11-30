@@ -58,6 +58,7 @@ type recentQueryLimiter struct {
 	counts map[uint64]int
 }
 
+// allow 在本机整分钟窗口内登记用户查询次数，超限时返回剩余等待秒数。
 func (l *recentQueryLimiter) allow(userID uint64) (bool, int) {
 	now := time.Now().Unix()
 	l.mu.Lock()
@@ -75,6 +76,7 @@ func (l *recentQueryLimiter) allow(userID uint64) (bool, int) {
 	return true, 0
 }
 
+// allow 在本机整分钟窗口内累计来源 IP 的注册登录次数，并限制记录总量。
 func (l *authLimiter) allow(ip string) (bool, int) {
 	now := time.Now().Unix()
 	l.mu.Lock()
@@ -92,6 +94,7 @@ func (l *authLimiter) allow(ip string) (bool, int) {
 	return true, 0
 }
 
+// limitAuth 提取 TCP 对端 IP 执行账号入口限频，允许时继续处理请求。
 func (s *Server) limitAuth(ctx context.Context, c *app.RequestContext) {
 	// 当前没有可信代理配置，只取 TCP 对端地址，不信任客户端伪造的转发头。
 	ip, _, err := net.SplitHostPort(c.RemoteAddr().String())

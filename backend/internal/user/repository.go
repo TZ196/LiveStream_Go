@@ -18,6 +18,7 @@ type User struct {
 	CreatedAt    time.Time `gorm:"autoCreateTime:false"`
 }
 
+// TableName 指定账号模型使用 users 表。
 func (User) TableName() string { return "users" }
 
 var (
@@ -30,8 +31,10 @@ type Repository struct {
 	db *gorm.DB
 }
 
+// NewRepository 使用启动入口提供的数据库实例创建账号仓库。
 func NewRepository(db *gorm.DB) *Repository { return &Repository{db: db} }
 
+// Create 插入账号，以数据库唯一约束裁决并发重名注册。
 func (r *Repository) Create(ctx context.Context, account *User) error {
 	err := r.db.WithContext(ctx).Create(account).Error
 	var mysqlErr *mysqldriver.MySQLError
@@ -42,6 +45,7 @@ func (r *Repository) Create(ctx context.Context, account *User) error {
 	return err
 }
 
+// FindByUsername 按规范化用户名读取登录校验所需的账号与密码哈希。
 func (r *Repository) FindByUsername(ctx context.Context, username string) (User, error) {
 	var account User
 	err := r.db.WithContext(ctx).Where("username = ?", username).Take(&account).Error
@@ -51,6 +55,7 @@ func (r *Repository) FindByUsername(ctx context.Context, username string) (User,
 	return account, err
 }
 
+// FindByID 按用户编号查询公开资料，供已认证请求读取当前账号。
 func (r *Repository) FindByID(ctx context.Context, id uint64) (User, error) {
 	var account User
 	// 当前用户查询只需要公开字段，不读取密码哈希。

@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -17,7 +18,9 @@ type outbound struct {
 	queued  time.Time
 }
 
+// encodeFrame 为业务数据增加版本与消息类型，编码成统一 WebSocket 帧。
 func encodeFrame(kind string, data any) ([]byte, error) {
+	// 公共信封把业务载荷包装为带版本和类型的 WebSocket 消息。
 	return json.Marshal(struct {
 		Version int    `json:"version"`
 		Type    string `json:"type"`
@@ -25,6 +28,7 @@ func encodeFrame(kind string, data any) ([]byte, error) {
 	}{1, kind, data})
 }
 
+// connection 持有一个真实 Socket、发送队列、关闭信号以及身份和归属租期。
 type connection struct {
 	socket       *websocket.Conn
 	send         chan *outbound
@@ -38,6 +42,7 @@ type connection struct {
 	leaseChanged chan struct{}
 }
 
+// newConnection 为新 Socket 建立有界发送队列，并按固定比例启用投递延迟采样。
 func (m *Manager) newConnection(socket *websocket.Conn) *connection {
 	c := &connection{socket: socket, send: make(chan *outbound, 128), done: make(chan struct{}), metrics: m.metrics, leaseChanged: make(chan struct{}, 1)}
 	if (m.connections.Add(1)-1)%64 == 0 {
@@ -57,12 +62,14 @@ func (c *connection) stopLocked(reason string) {
 	}
 }
 
+// stop 在投递锁保护下停用连接，使并发退出路径可以重复调用。
 func (c *connection) stop(reason string) {
 	c.delivery.Lock()
 	c.stopLocked(reason)
 	c.delivery.Unlock()
 }
 
+// acceptingLocked 检查关闭、身份到期与租约到期状态，调用方须持有连接投递锁。
 func (c *connection) acceptingLocked() bool {
 	select {
 	case <-c.done:
@@ -88,12 +95,14 @@ func (c *connection) accepting() bool {
 	return c.acceptingLocked()
 }
 
+// leaseDeadline 在投递锁保护下读取当前连接的归属租约截止时间。
 func (c *connection) leaseDeadline() time.Time {
 	c.delivery.Lock()
 	defer c.delivery.Unlock()
 	return c.leaseUntil
 }
 
+// extendLease 更新确认后的租期并通知写循环重新设置到期定时器。
 func (c *connection) extendLease(deadline time.Time) {
 	c.delivery.Lock()
 	defer c.delivery.Unlock()
@@ -113,6 +122,7 @@ func (c *connection) extendLease(deadline time.Time) {
 	}
 }
 
+// closeCode 将连接关闭原因转换为前端能够识别的 WebSocket 关闭码。
 func closeCode(reason string) int {
 	switch reason {
 	case "replaced":
@@ -125,16 +135,21 @@ func closeCode(reason string) int {
 		return 4004
 	case "shutdown":
 		return websocket.CloseServiceRestart
-	case "lease_expired", "ownership_unavailable", "queue_full", "write_timeout":
+	case "lease_expired", "ownership_unavailable", "queue_full", "write_timeout", "join_timeout":
 		return websocket.CloseTryAgainLater
 	default:
 		return 0
 	}
 }
 
-func endSocket(socket *websocket.Conn, reason string) {
-	if code := closeCode(reason); code != 0 {
-		_ = socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(200*time.Millisecond))
+// endSocket 在剩余预算内尽力通知关闭原因；期限耗尽则直接释放 Socket。
+func endSocket(ctx context.Context, socket *websocket.Conn, reason string) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	if remaining, ok := ctx.Deadline(); ok && remaining.Before(deadline) {
+		deadline = remaining
+	}
+	if code := closeCode(reason); code != 0 && ctx.Err() == nil && deadline.After(time.Now()) {
+		_ = socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), deadline)
 	}
 	_ = socket.Close()
 }
@@ -161,6 +176,7 @@ func (c *connection) offer(msg *outbound) bool {
 	}
 }
 
+// enqueue 持连接投递锁尝试入队一帧，队列满时停用该连接。
 func (c *connection) enqueue(payload []byte) {
 	c.delivery.Lock()
 	c.offer(&outbound{payload: payload})
@@ -185,18 +201,27 @@ func (m *Manager) sendRoomFrame(view *audience, clients []*connection, msg *outb
 }
 
 // writeLoop 独占常规写入。退出后由同一协程从房间摘除连接，再关闭 Socket。
-func (c *connection) writeLoop(initial []byte) {
+func (c *connection) writeLoop(initial []byte, joinDeadline time.Time, initialWritten chan<- error) {
 	reason := "peer_closed"
+	joining := true
+	// 写循环任一路径退出时都停用连接，并保留本次关闭原因。
 	defer func() { c.stop(reason) }()
+	// 写循环通过此函数设置最短有效期限，串行发送数据或 Ping 帧。
 	write := func(kind int, data []byte) bool {
 		if !c.accepting() {
 			return false
 		}
 		deadline := time.Now().Add(5 * time.Second)
+		if joining && joinDeadline.Before(deadline) {
+			deadline = joinDeadline
+		}
 		if lease := c.leaseDeadline(); lease.Before(deadline) {
 			deadline = lease
 		}
-		_ = c.socket.SetWriteDeadline(deadline)
+		if err := c.socket.SetWriteDeadline(deadline); err != nil {
+			reason = "write_error"
+			return false
+		}
 		err := c.socket.WriteMessage(kind, data)
 		if err == nil {
 			return true
@@ -209,8 +234,11 @@ func (c *connection) writeLoop(initial []byte) {
 		return false
 	}
 	if !write(websocket.TextMessage, initial) {
+		initialWritten <- errors.New("首屏发送失败")
 		return
 	}
+	joining = false
+	initialWritten <- nil
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	lease := time.NewTimer(time.Until(c.leaseDeadline()))

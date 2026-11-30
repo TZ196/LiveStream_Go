@@ -11,6 +11,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/likes"
 )
 
+// BoardRow 定义公开榜单中一名用户的名次、编号、用户名和精确累计数。
 type BoardRow struct {
 	Rank     int    `json:"rank"`
 	UserID   string `json:"user_id"`
@@ -18,11 +19,13 @@ type BoardRow struct {
 	Count    string `json:"count"`
 }
 
+// BoardMe 定义当前用户的本场累计，以及进入前百时的公开名次。
 type BoardMe struct {
 	Count string `json:"count"`
 	Rank  int    `json:"rank,omitempty"`
 }
 
+// BoardResponse 返回指定场次的投影版本、前百榜单与当前用户个人状态。
 type BoardResponse struct {
 	RoomID        string     `json:"room_id"`
 	SessionID     string     `json:"session_id"`
@@ -37,50 +40,78 @@ type BoardResponse struct {
 // 每次替换整个前 100 名切片，调用方拿到的快照可在锁外读取。
 type publicBoard struct {
 	mu       sync.Mutex
+	refresh  roomMutex
+	epoch    string
 	revision string
 	rows     []BoardRow
 }
 
 var errBoardBusy = errors.New("本场榜单缓存正在读取")
 
+// personalUpdate 保存单个用户的最新累计、版本及需要接收个人推送的本机连接。
 type personalUpdate struct {
 	revision int64
 	count    string
 	clients  map[*connection]struct{}
 }
 
+// readBoard 串行读取场次榜单并补全用户名，按调用用途取得共享缓存或临时快照。
 func (manager *Manager) readBoard(ctx context.Context, view *audience, roomID, sessionID, userID string) (BoardResponse, error) {
 	cache := &publicBoard{}
 	if view != nil {
 		cache = &view.board
 	}
+	cache.mu.Lock()
+	if cache.refresh == nil {
+		cache.refresh = make(roomMutex, 1)
+	}
+	refresh := cache.refresh
+	cache.mu.Unlock()
 	if userID == "" {
 		// 广播读取可以留到下个周期，不在其他请求持有的缓存锁后排队。
-		if !cache.mu.TryLock() {
+		if !refresh.TryLock() {
 			return BoardResponse{}, errBoardBusy
 		}
 	} else {
-		cache.mu.Lock()
+		if err := refresh.LockContext(ctx); err != nil {
+			return BoardResponse{}, err
+		}
 	}
-	defer cache.mu.Unlock()
+	defer refresh.Unlock()
 	current := manager.current.Load()
-	snap, err := current.projection.ReadBoard(ctx, roomID, sessionID, userID, cache.revision)
+	cache.mu.Lock()
+	known, rows := cache.revision, append([]BoardRow{}, cache.rows...)
+	if cache.epoch != current.epoch {
+		known, rows = "", []BoardRow{}
+	}
+	cache.mu.Unlock()
+	// 数据锁外执行网络请求；每场刷新令牌只限制同场查询，不阻塞其他房间。
+	snap, err := current.projection.ReadBoard(ctx, roomID, sessionID, userID, known)
 	if err != nil {
 		return BoardResponse{}, err
 	}
-	if snap.Revision != cache.revision {
-		rows, err := manager.resolveRows(ctx, snap.Top, cache.rows)
+	if snap.Revision != known {
+		rows, err = manager.resolveRows(ctx, snap.Top, rows)
 		if err != nil {
 			return BoardResponse{}, err
 		}
-		cache.revision, cache.rows = snap.Revision, rows
 	}
+	if err := ctx.Err(); err != nil {
+		return BoardResponse{}, err
+	}
+	cache.mu.Lock()
+	if manager.current.Load() != current {
+		cache.mu.Unlock()
+		return BoardResponse{}, errBoardBusy
+	}
+	cache.epoch, cache.revision, cache.rows = current.epoch, snap.Revision, rows
+	cache.mu.Unlock()
 	answer := BoardResponse{
 		RoomID: roomID, SessionID: sessionID, Epoch: current.epoch,
 		Revision: snap.Revision, LikesRevision: snap.LikesRevision,
-		Top: cache.rows, Me: BoardMe{Count: snap.Personal},
+		Top: rows, Me: BoardMe{Count: snap.Personal},
 	}
-	for _, row := range cache.rows {
+	for _, row := range rows {
 		if row.UserID == userID {
 			answer.Me.Rank = row.Rank
 			break
@@ -89,6 +120,7 @@ func (manager *Manager) readBoard(ctx context.Context, view *audience, roomID, s
 	return answer, nil
 }
 
+// resolveRows 复用已有用户名，批量查询缺失账号后组装带名次的公开榜单。
 func (manager *Manager) resolveRows(ctx context.Context, ranked []likes.RankedUser, previous []BoardRow) ([]BoardRow, error) {
 	names := make(map[string]string, len(previous))
 	for _, row := range previous {
@@ -123,20 +155,22 @@ func (manager *Manager) resolveRows(ctx context.Context, ranked []likes.RankedUs
 
 // Leaderboard 供通过登录和场次校验的 HTTP 请求读取，个人数据只属于当前请求。
 func (manager *Manager) Leaderboard(ctx context.Context, roomID, sessionID, userID uint64) (BoardResponse, error) {
-	manager.admission.RLock()
-	defer manager.admission.RUnlock()
+	if err := manager.beginRoomRead(ctx); err != nil {
+		return BoardResponse{}, err
+	}
+	defer manager.endRoomRead()
 	if !manager.available.Load() {
 		return BoardResponse{}, errors.New("实时点赞暂不可用")
 	}
 	if err := manager.current.Load().initializer.EnsureSession(ctx, roomID, sessionID); err != nil {
-		manager.SetAvailable(false)
+		manager.projectionReadFailed(ctx, err)
 		return BoardResponse{}, err
 	}
 	view := manager.lookup(sessionID)
 	answer, err := manager.readBoard(ctx, view, strconv.FormatUint(roomID, 10), strconv.FormatUint(sessionID, 10), strconv.FormatUint(userID, 10))
 	if err != nil || view == nil {
 		if err != nil {
-			manager.SetAvailable(false)
+			manager.projectionReadFailed(ctx, err)
 		}
 		return answer, err
 	}
@@ -145,12 +179,22 @@ func (manager *Manager) Leaderboard(ctx context.Context, roomID, sessionID, user
 		return BoardResponse{}, err
 	}
 	// 首个 HTTP 快照可作为差量起点。readBoard 已释放缓存锁，房间锁只保护分发进度。
-	view.mu.Lock()
+	if err := view.mu.LockContext(ctx); err != nil {
+		return BoardResponse{}, err
+	}
 	if !view.closed.Load() && view.lastTop == nil && view.wantedBoard == 0 {
 		view.sentBoard, view.lastTop = version, answer.Top
 	}
 	view.mu.Unlock()
 	return answer, nil
+}
+
+// projectionReadFailed 只把依赖或投影错误升级为恢复保护，用户取消和本地竞争不影响全局能力。
+func (manager *Manager) projectionReadFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBoardBusy) {
+		return
+	}
+	manager.SetAvailable(false)
 }
 
 // delta 仅发变化的名次；超过单帧预算时客户端按版本获取一次 HTTP 快照。
@@ -172,6 +216,7 @@ func boardDelta(old []BoardRow, base string, board BoardResponse) ([]byte, error
 	return encodeFrame("LIKE_BOARD_REFRESH", map[string]string{"room_id": board.RoomID, "session_id": board.SessionID, "projection_epoch": board.Epoch, "revision": board.Revision})
 }
 
+// RunLeaderboard 每秒合并处理公开榜单与个人累计，收到取消信号后退出。
 func (manager *Manager) RunLeaderboard(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -185,12 +230,14 @@ func (manager *Manager) RunLeaderboard(ctx context.Context) {
 	}
 }
 
+// personalSnapshot 保存一次个人推送对应的版本、累计数和固定收件人快照。
 type personalSnapshot struct {
 	revision int64
 	count    string
 	clients  []*connection
 }
 
+// flushLeaderboard 遍历本机活动场次，在点赞可用且未取消时刷新榜单推送。
 func (manager *Manager) flushLeaderboard(ctx context.Context) {
 	for sessionID, view := range manager.roomList() {
 		if ctx.Err() != nil || !manager.available.Load() {
@@ -200,6 +247,7 @@ func (manager *Manager) flushLeaderboard(ctx context.Context) {
 	}
 }
 
+// flushRoomLeaderboard 取走本场待发个人更新，读取公开榜变化并按基础版本生成差量。
 func (manager *Manager) flushRoomLeaderboard(ctx context.Context, sessionID uint64, view *audience) {
 	// 忙场次的待发标记仍留在房间，下一轮再取，定时器可继续处理其他场次。
 	if !view.mu.TryLock() {

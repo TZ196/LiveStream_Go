@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +22,9 @@ type Consumer struct {
 	topicID    string
 	group      string
 	partitions []int32
+	closeOnce  sync.Once
+	closed     chan struct{}
+	closeErr   error
 }
 
 // NewConsumer 创建一个消费组成员，并要求 live.events 已存在且有稳定 Topic UUID。
@@ -38,32 +42,37 @@ func newKafkaClient(ctx context.Context, brokers []string, group string, opts ..
 	if err != nil {
 		return nil, err
 	}
+	consumer := &Consumer{client: client, group: group, closed: make(chan struct{})}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = consumer.CloseContext(ctx)
+		}
+	}()
 	request := kmsg.NewPtrMetadataRequest()
 	name := "live.events"
 	request.Topics = []kmsg.MetadataRequestTopic{{Topic: &name}}
 	response, err := request.RequestWith(ctx, client)
 	if err != nil {
-		client.Close()
 		return nil, fmt.Errorf("获取 Kafka Topic 元数据: %w", err)
 	}
 	if len(response.Topics) != 1 || response.Topics[0].ErrorCode != 0 || response.Topics[0].TopicID == [16]byte{} {
-		client.Close()
 		return nil, errors.New("Kafka Topic 不存在或缺少稳定 UUID")
 	}
 	topicID := uuid.UUID(response.Topics[0].TopicID).String()
 	if len(response.Topics[0].Partitions) != 16 {
-		client.Close()
 		return nil, errors.New("live.events 分区数必须为 16，变更需要迁移")
 	}
 	partitions := make([]int32, 0, 16)
 	for _, part := range response.Topics[0].Partitions {
 		if part.ErrorCode != 0 {
-			client.Close()
 			return nil, errors.New("Kafka 分区元数据不可用")
 		}
 		partitions = append(partitions, part.Partition)
 	}
-	return &Consumer{client: client, topicID: topicID, group: group, partitions: partitions}, nil
+	consumer.topicID, consumer.partitions = topicID, partitions
+	initialized = true
+	return consumer, nil
 }
 
 // TopicID 返回消费者绑定的 Kafka Topic UUID。
@@ -86,6 +95,7 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 			return fmt.Errorf("Kafka 拉取失败: %v", errs)
 		}
 		var processingErr error
+		// 逐条解码、处理并同步提交位置，任一步失败都保留后续记录待重放。
 		fetches.EachRecord(func(record *kgo.Record) {
 			if processingErr != nil {
 				return
@@ -114,8 +124,30 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 	}
 }
 
-// Close 释放消费组连接，调用前应取消 Run 的上下文。
-func (consumer *Consumer) Close() { consumer.client.Close() }
+// Close 供独立维护任务做短预算收尾；常驻进程统一使用 CloseContext。
+func (consumer *Consumer) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = consumer.CloseContext(ctx)
+}
+
+// CloseContext 必须在 Run 退出后调用；先有限等待离组，再关闭 SDK。
+func (consumer *Consumer) CloseContext(ctx context.Context) error {
+	consumer.closeOnce.Do(func() {
+		go func() {
+			consumer.client.AllowRebalance()
+			consumer.closeErr = consumer.client.LeaveGroupContext(ctx)
+			consumer.client.Close()
+			close(consumer.closed)
+		}()
+	})
+	select {
+	case <-consumer.closed:
+		return consumer.closeErr
+	case <-ctx.Done():
+		return fmt.Errorf("consumer group=%s: %w", consumer.group, ctx.Err())
+	}
+}
 
 // CommittedOffsets 读取消费组的已提交位置；-1 表示该分区尚无位置。
 func (consumer *Consumer) CommittedOffsets(ctx context.Context) (map[int32]int64, error) {
@@ -196,6 +228,7 @@ func (consumer *Consumer) logOffsets(ctx context.Context, timestamp int64) (map[
 	return offsets, nil
 }
 
+// requireInactive 检查当前消费组已无活跃成员，供恢复期间安全对齐位移。
 func (consumer *Consumer) requireInactive(ctx context.Context) error {
 	request := kmsg.NewPtrDescribeGroupsRequest()
 	request.Groups = []string{consumer.group}
@@ -231,6 +264,7 @@ func (consumer *Consumer) resetOffsets(ctx context.Context, offsets map[int32]in
 	}
 }
 
+// resetOffsetsOnce 向已退出的消费组提交完整恢复位置，并读回确认实际生效值。
 func (consumer *Consumer) resetOffsetsOnce(ctx context.Context, offsets map[int32]int64) error {
 	if err := consumer.requireInactive(ctx); err != nil {
 		return err
@@ -291,7 +325,9 @@ func (consumer *Consumer) verifyReplay(ctx context.Context, brokers []string, pr
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
+	// 重放核验只有 Kafka 资源，关闭观察也必须沿用本次核验的剩余预算。
+	readerOwner := &Consumer{client: reader, group: "projection-replay", closed: make(chan struct{})}
+	defer func() { _ = readerOwner.CloseContext(ctx) }()
 	for len(positions) > 0 {
 		fetched := reader.PollRecords(ctx, 256)
 		if ctx.Err() != nil {

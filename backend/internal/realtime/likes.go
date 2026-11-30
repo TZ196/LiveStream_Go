@@ -28,7 +28,7 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 	if err != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(manager.dispatchCtx, 5*time.Second)
 	err = manager.publishLike(ctx, proof, event)
 	cancel()
 	if err != nil {
@@ -39,13 +39,12 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 	return true
 }
 
-// publishLike 持有准入读锁直到发送结束；暂停取得写锁后，所有旧发送都已返回。
+// publishLike 登记在途发布后在锁外查询和发送；暂停等待调用返回，Drain 另行核对真实发送结束。
 func (manager *Manager) publishLike(ctx context.Context, proof ticket, event likes.LikeEvent) error {
-	manager.likeAdmission.RLock()
-	defer manager.likeAdmission.RUnlock()
-	if !manager.available.Load() || manager.producer == nil {
-		return errors.New("点赞接收已暂停")
+	if err := manager.beginLikePublish(ctx); err != nil {
+		return err
 	}
+	defer manager.endLikePublish()
 	active, err := manager.rooms.ActiveSession(ctx, proof.roomID)
 	if err != nil || active.ID != proof.sessionID {
 		return errors.New("直播场次已改变")
@@ -67,9 +66,9 @@ func readLikeCount(data json.RawMessage) (int64, error) {
 
 // Resume 允许点赞准入；共享连接通过新首屏识别恢复后的投影版本。
 func (manager *Manager) Resume() {
-	manager.admission.RLock()
-	stopped := manager.stopping
-	manager.admission.RUnlock()
+	manager.admission.Lock()
+	stopped := manager.stopping.Load()
+	manager.admission.Unlock()
 	if stopped {
 		return
 	}
@@ -78,8 +77,12 @@ func (manager *Manager) Resume() {
 		view.pauseNotified = false
 		view.mu.Unlock()
 	}
-	manager.available.Store(true)
-	manager.state.Store("READY")
+	manager.admission.Lock()
+	if !manager.stopping.Load() {
+		manager.available.Store(true)
+		manager.state.Store("READY")
+	}
+	manager.admission.Unlock()
 }
 
 var unavailableFrame = []byte(`{"version":1,"type":"LIKES_UNAVAILABLE","data":{}}`)
@@ -113,30 +116,24 @@ func (manager *Manager) SetAvailable(available bool) {
 	}
 }
 
+// State 读取点赞检查、就绪、恢复中或阻断的当前状态。
 func (manager *Manager) State() string { return manager.state.Load().(string) }
 
+// Available 读取点赞是否已经开放新请求准入。
 func (manager *Manager) Available() bool { return manager.available.Load() }
 
 // Pause 只封闭点赞准入并等待本业务在途发布，保留共享 WebSocket 和弹幕。
-func (manager *Manager) Pause(state string) {
+func (manager *Manager) Pause(ctx context.Context, state string) error {
 	manager.available.Store(false)
 	manager.state.Store(state)
-	manager.waitForRoomChanges()
-	manager.waitForLikePublishes()
+	if err := manager.beginRoomChange(ctx, true); err != nil {
+		return err
+	}
+	manager.UnlockAdmission()
+	return manager.waitForLikePublishes(ctx)
 }
 
-// waitForRoomChanges 等待已准入的房间操作结束，函数返回时立即释放共享锁。
-func (manager *Manager) waitForRoomChanges() {
-	manager.admission.Lock()
-	defer manager.admission.Unlock()
-}
-
-// waitForLikePublishes 等待旧点赞发布收尾，此时不再占用共享房间锁。
-func (manager *Manager) waitForLikePublishes() {
-	manager.likeAdmission.Lock()
-	defer manager.likeAdmission.Unlock()
-}
-
+// UseProjection 切换到已验证的点赞投影，版本变化时重置本机快照并恢复准入。
 func (manager *Manager) UseProjection(projection *likes.ProjectionRepository, initializer *likes.ProjectionInitializer) {
 	old := manager.current.Load()
 	if old.epoch != projection.Epoch() {

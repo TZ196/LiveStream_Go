@@ -15,7 +15,10 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// word 保存规范化后的违规词及其审核分类。
 type word struct{ Term, Category string }
+
+// node 保存 AC 自动机节点的字符转移、失败指针和命中输出。
 type node struct {
 	Next    map[rune]int
 	Failure int
@@ -28,6 +31,8 @@ type Moderator struct {
 	words   []word
 	Version string
 }
+
+// Match 表示一次违规词命中，位置按审核副本中的 rune 计算。
 type Match struct {
 	Category   string
 	Start, End int
@@ -40,6 +45,7 @@ func normalizeReview(value string) string {
 	return strings.NewReplacer("\u200b", "", "\ufeff", "").Replace(value)
 }
 
+// LoadModerator 打开本地词库并完整构建审核器，读取或格式错误时停止加载。
 func LoadModerator(path string) (*Moderator, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -49,6 +55,7 @@ func LoadModerator(path string) (*Moderator, error) {
 	return ReadModerator(file)
 }
 
+// ReadModerator 校验并规范化词库，构建 Trie 与失败指针，计算固定审核版本。
 func ReadModerator(reader io.Reader) (*Moderator, error) {
 	scanner := bufio.NewScanner(io.LimitReader(reader, 1024*1024+1))
 	scanner.Buffer(make([]byte, 4096), 16*1024)
@@ -87,6 +94,7 @@ func ReadModerator(reader io.Reader) (*Moderator, error) {
 	if len(moderator.words) == 0 {
 		return nil, errors.New("审核词库不能为空")
 	}
+	// 按规范化词文本排序，使输入行顺序变化时仍能得到稳定审核版本。
 	sort.Slice(moderator.words, func(i, j int) bool { return moderator.words[i].Term < moderator.words[j].Term })
 	canonical := "nfkc-lower-remove-200b-feff/v1\n"
 	for index, item := range moderator.words {

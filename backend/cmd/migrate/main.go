@@ -21,6 +21,7 @@ const usage = `用法：migrate
 LIVESTREAM_MYSQL_USER、LIVESTREAM_MYSQL_PASSWORD；不会自动读取 .env 文件。
 `
 
+// main 解析迁移命令的帮助与配置，执行独立数据库迁移。
 func main() {
 	args := os.Args[1:]
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
@@ -46,6 +47,7 @@ func main() {
 	logger.Info("migration_complete", "version", database.RequiredSchemaVersion)
 }
 
+// run 建立数据库连接并执行待完成版本，结束时关闭连接池。
 func run(cfg config.Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

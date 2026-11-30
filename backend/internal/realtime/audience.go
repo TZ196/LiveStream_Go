@@ -42,8 +42,13 @@ type audience struct {
 // 容量为一的令牌用于互斥，消费路径可在业务期限到达时退出等待。
 type roomMutex chan struct{}
 
-func (mu roomMutex) Lock()   { mu <- struct{}{} }
+// Lock 等待并取得场次互斥令牌，供必须完成的短临界区使用。
+func (mu roomMutex) Lock() { mu <- struct{}{} }
+
+// Unlock 归还当前持有的场次互斥令牌。
 func (mu roomMutex) Unlock() { <-mu }
+
+// TryLock 尝试立即取得场次锁，供允许留到下一周期的合并推送使用。
 func (mu roomMutex) TryLock() bool {
 	select {
 	case mu <- struct{}{}:
@@ -52,6 +57,8 @@ func (mu roomMutex) TryLock() bool {
 		return false
 	}
 }
+
+// LockContext 在调用方期限内等待场次锁，取消时退出并归还可能已取得的令牌。
 func (mu roomMutex) LockContext(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
@@ -66,6 +73,7 @@ func (mu roomMutex) LockContext(ctx context.Context) error {
 	}
 }
 
+// newAudience 创建单个场次的观众集合、有界弹幕队列及点赞合并状态。
 func newAudience(roomID uint64) *audience {
 	return &audience{
 		mu:          make(roomMutex, 1),
@@ -79,18 +87,21 @@ func newAudience(roomID uint64) *audience {
 	}
 }
 
+// lookup 在目录读锁下查找指定直播场次的本机观众状态。
 func (manager *Manager) lookup(sessionID uint64) *audience {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return manager.audiences[sessionID]
 }
 
+// roomList 复制当前场次目录，供后台任务释放目录锁后逐场处理。
 func (manager *Manager) roomList() map[uint64]*audience {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return maps.Clone(manager.audiences)
 }
 
+// copyClients 复制连接引用供锁外分发，调用方负责保护原连接集合。
 func copyClients(clients map[*connection]struct{}) []*connection {
 	list := make([]*connection, 0, len(clients))
 	for client := range clients {
@@ -142,6 +153,7 @@ func (manager *Manager) register(roomID, sessionID uint64, userID string, client
 	}
 }
 
+// removeClient 从场次中移除连接与对应用户，最后一人离开时停止并移除该场状态。
 func (manager *Manager) removeClient(sessionID uint64, view *audience, userID string, client *connection) {
 	view.mu.Lock()
 	delete(view.clients, client)
@@ -188,7 +200,9 @@ func (manager *Manager) detachRooms(roomID uint64, reason string) {
 	}
 }
 
+// stop 将场次标记为关闭并一次性唤醒等待其结束的分发任务。
 func (view *audience) stop() {
 	view.closed.Store(true)
+	// 结束信号只关闭一次，使重复的关播和最后观众退出都可安全收尾。
 	view.closeOnce.Do(func() { close(view.done) })
 }
