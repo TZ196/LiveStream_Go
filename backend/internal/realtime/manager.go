@@ -159,7 +159,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	client := manager.newConnection(socket)
 	// WebSocket 升级期间主播可能已经关播。重新核对场次后才允许新窗口接管旧观看。
 	if err := manager.beginRoomRead(request.Context()); err != nil {
-		endSocket(socket, "ownership_unavailable")
+		endSocket(join, socket, "ownership_unavailable")
 		return
 	}
 	check, cancel = context.WithTimeout(request.Context(), time.Second)
@@ -171,7 +171,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		if errors.Is(err, room.ErrUnavailable) {
 			reason = "ownership_unavailable"
 		}
-		endSocket(socket, reason)
+		endSocket(join, socket, reason)
 		return
 	}
 	owner := ownershipRecord{UserID: userID, InstanceID: manager.instanceID, ConnectionID: connectionID.String(),
@@ -191,7 +191,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		case !proof.identity.ExpiresAt.After(time.Now()):
 			reason = "auth_expired"
 		}
-		endSocket(socket, reason)
+		endSocket(join, socket, reason)
 		return
 	}
 	client.leaseUntil = deadline
@@ -236,7 +236,7 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		client.writeLoop(initial, deadlineOf(join), initialWritten)
 		manager.deactivate(member, "peer_closed")
 		// 跳过业务队列发送关闭原因，队列满时同样可以尝试通知。
-		endSocket(socket, client.endReason)
+		endSocket(manager.cleanupContext(), socket, client.endReason)
 		if client.probe != nil {
 			client.expireProbe(time.Now(), true)
 		}
@@ -247,6 +247,9 @@ func (manager *Manager) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		if err == nil {
 			joined = true
 			manager.readMessages(client, proof)
+		} else {
+			// 首屏失败时立即打断写协程收尾，不能另加一次关闭通知的等待。
+			_ = socket.Close()
 		}
 	case <-join.Done():
 		client.stop("join_timeout")

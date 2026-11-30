@@ -63,7 +63,7 @@ HTTP 的读请求期限仍为 5s；空闲 Keep-Alive 显式限制为 5s。响应
 | `backend/internal/config/config.go` | 没有接入整体预算；Worker 无同配置退出预算读取入口 | 增加 WS 接入时长和校验；Worker 复用退出环境变量，不要求 API 的 JWT 配置 |
 | `backend/configs/.env.example` | 没有接入预算示例 | 增加默认 6s 的环境变量及适用范围说明 |
 | `backend/internal/realtime/manager.go` | 接入多个子操作可累计超时；Close 直接无限 Wait | 单个接入预算覆盖首屏写出；停机与最终激活互斥；一次真实关闭信号和有限观察 |
-| `backend/internal/realtime/delivery.go` | 首屏只受一般 5s 写期限约束 | 首屏使用接入、租约、一般写期限的最小值，并回传实际写入结果 |
+| `backend/internal/realtime/delivery.go` | 首屏只受一般 5s 写期限约束，关闭通知另开 200ms | 首屏使用接入、租约、一般写期限的最小值并回传实际结果；关闭通知取剩余接入或退出预算，超期直接关 Socket |
 | `backend/internal/realtime/ownership.go` | 条件清理重新创建独立 Context | 接受调用方剩余预算；超时由原 TTL 回收，仍校验原连接身份 |
 | `backend/internal/realtime/presence.go` | 握手名额预留等待不可取消；无法配置总接入时长 | 准入接受 Context；组装阶段设置接入时长；原替换、人数、配额语义保留 |
 | `backend/internal/realtime/metrics.go` | 抓取没有处理期限和共享并发限额 | 监听前依赖组装完成，首次抓取固定 Handler；一秒处理期限、最多两次在途抓取 |
@@ -97,12 +97,13 @@ go build ./...
 LIVESTREAM_TEST_SLOW=1 go test -race ./internal/realtime -run '^TestWebSocketMissingPong$' -count=1 -v
 LIVESTREAM_TEST_SLOW=1 go test -race ./internal/likes -run '^TestConsumerCommitTimeoutPreservesReplay$' -count=1 -v
 LIVESTREAM_TEST_PROCESSES=1 go test -race ./cmd/api -run '^TestProcess' -count=1 -v
+go test ./internal/database -run '^$' -bench '^BenchmarkRedisContextDeadline$' -benchtime=3000x -count=5 -benchmem
 ```
 
 | 场景 | 预期 | 本轮实际结果 |
 | --- | --- | --- |
 | Redis 正常、不可达、池耗尽、重试到期、恢复 | 请求按原预算退出；恢复后可用 | 通过。50ms 预算与 200ms 响应延迟对照，包含后续恢复检查约 52.5ms；其他场景均有实测耗时断言 |
-| Redis 正常请求微基准 | 开启 Context 支持不引入明显的本地样本开销 | 三组各 300 次：原配置约 0.160～0.203ms/次，新配置约 0.160～0.175ms/次，均约 584B、15 次分配。仅模拟服务微样本，不作性能提升结论 |
+| Redis 正常请求微基准 | 检查正常请求的分配与耗时变化 | 三组各 300 次：原配置约 0.160～0.176ms/次，新配置约 0.171～0.264ms/次。由于出现慢样本，追加五组各 3000 次：原配置约 0.159～0.201ms/次，新配置约 0.149～0.182ms/次，均为 584B、15 次分配。未观察到稳定劣化，但仅为模拟服务样本，不证明没有开销或容量提升 |
 | 锁等待取消、释放后可重入、并发场次变更 | 等待可取消，不重复释放，不破坏互斥 | 通过；包含 16 个协程各 50 次变更与读取竞争 |
 | 榜单刷新竞争、并发查询 | 等待响应取消，快照版本一致，本地取消不暂停全局点赞 | 通过；真实 Redis 和 MySQL，24 个并发空榜读取 |
 | 两种 Producer 确认迟到、不可达、关闭有在途记录 | 请求有限返回，真实记录继续记账，关闭不伪造完成 | 通过；延迟 SDK 回调交接验证 50ms 调用等待边界，两业务分别覆盖 |
@@ -114,12 +115,14 @@ LIVESTREAM_TEST_PROCESSES=1 go test -race ./cmd/api -run '^TestProcess' -count=1
 | 进房后继续观看、替换后旧窗口重连 | 接入期限不关闭正常长连接，旧 watch 不能抢回 | 通过；150ms 接入预算下连接在 200ms 后仍可用，旧观看编号被拒绝 |
 | 实际 Ping/Pong 失联 | 保留原 60s 读期限，租约续期不掩盖失联 | 通过；不回复 Pong 的连接约 60.39s 被回收 |
 | Manager / 回填任务超过退出观察预算 | 返回超时但不伪造真实完成信号或释放任务名额 | 通过；释放被阻塞任务后，真实完成信号才关闭 |
-| 真实 API、Worker、登录、房间、WebSocket、点赞和弹幕 | 原 ID 重试不重复落库；有活跃连接也能正常退出 | 通过；同一 3 赞请求两次、同一弹幕两次，SQL 最终为 3 赞/1 条；10s 退出预算下 API 约 4.60s、Worker 约 31.90ms 正常退出 |
-| 真实进程退出预算不足 | 非零退出，报告未完成步骤，不提前释放共享池 | 通过；100µs 人为预算、8 个在途密码计算请求，约 8.67ms 后异常退出并记录 `shutdown_incomplete`。不是微秒级硬实时保证 |
+| 真实 API、Worker、登录、房间、WebSocket、点赞和弹幕 | 原 ID 重试不重复落库；有活跃连接也能正常退出 | 通过；同一 3 赞请求两次、同一弹幕两次，SQL 最终为 3 赞/1 条；最终关闭通知补丁下，10s 退出预算中 API 约 4.65s、Worker 约 35.53ms 正常退出 |
+| 真实进程退出预算不足 | 非零退出，报告未完成步骤，不提前释放共享池 | 通过；100µs 人为预算、8 个在途密码计算请求，最终约 7.33ms 后异常退出并记录 `shutdown_incomplete`。不是微秒级硬实时保证 |
 
 Producer 延迟回调用例是驱动处理路径注入，不冒充实际网络延迟。消费提交故障另用真实 Broker 暂停验证；最初用同步 Hook 阻塞提交的夹具不能代表可取消网络等待，已经替换，没有据此修改消费提交语义。
 
-原始证据保留在本机 `/tmp/ls-timeouts-final-{vet,test,race,build}.log`、`/tmp/ls-timeouts-consumer-network.log`、`/tmp/ls-timeouts-process-tests.log` 和 `/tmp/livestream-timeout-validation-20261130/`。默认全包检查、慢用例和真实进程用例分别记录，不能把默认跳过写成已执行。
+HTTP 夹具最终先通过真实健康请求确认协议可用，再读取 200 响应头、暂停正文读取以触发写期限；合法的 EOF 或 TCP reset 均表示连接已关闭，不能把仅 TCP 可连接当作服务已经能正确响应。
+
+原始证据保留在本机 `/tmp/ls-timeouts-final-{vet,test,race,build,benchmark}.log`、`/tmp/ls-timeouts-final-benchmark-stability.log`、`/tmp/ls-timeouts-consumer-network.log`、`/tmp/ls-timeouts-process-tests.log` 和 `/tmp/livestream-timeout-validation-20261130/`。默认全包检查、慢用例和真实进程用例分别记录，不能把默认跳过写成已执行。
 
 前端和 Compose 配置未修改，对应检查不适用。未执行公网、跨 API、生产容灾、长时高负载及大规模慢连接验证，不提供容量或性能提升指标。
 

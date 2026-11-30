@@ -43,7 +43,7 @@ type Server struct {
 	state atomic.Int32
 }
 
-// New 使用已校验的配置组装 HTTP 服务；开始监听由入口调用 Spin 完成。
+// New 使用已校验的配置组装 HTTP 服务；入口通过 Run 和 Shutdown 协调监听与退出。
 func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Service, rooms *room.Service, tokens *user.Tokens) *Server {
 	hertzServer := server.New(
 		server.WithHostPorts(cfg.HTTPAddr),

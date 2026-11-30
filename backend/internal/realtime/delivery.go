@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -141,10 +142,14 @@ func closeCode(reason string) int {
 	}
 }
 
-// endSocket 在短写期限内尝试发送关闭原因，再关闭实际 Socket。
-func endSocket(socket *websocket.Conn, reason string) {
-	if code := closeCode(reason); code != 0 {
-		_ = socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(200*time.Millisecond))
+// endSocket 在剩余预算内尽力通知关闭原因；期限耗尽则直接释放 Socket。
+func endSocket(ctx context.Context, socket *websocket.Conn, reason string) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	if remaining, ok := ctx.Deadline(); ok && remaining.Before(deadline) {
+		deadline = remaining
+	}
+	if code := closeCode(reason); code != 0 && ctx.Err() == nil && deadline.After(time.Now()) {
+		_ = socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), deadline)
 	}
 	_ = socket.Close()
 }
