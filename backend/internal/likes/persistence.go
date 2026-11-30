@@ -11,7 +11,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -65,6 +67,62 @@ func (repository *PersistenceRepository) PersistLike(ctx context.Context, record
 		sql = `INSERT INTO worker_checkpoints (consumer_group, topic_id, partition_id, next_offset) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE next_offset = GREATEST(next_offset, VALUES(next_offset))`
 		return tx.Exec(sql, "live-persistence", record.TopicID, record.Partition, record.NextOffset).Error
 	})
+}
+
+// PersistLikeBatch 使用多行 INSERT 保存完整批次；任何错误都回滚 Inbox、明细和检查点。
+// 唯一键重复交给消费层回退到原 PersistLike，不能在这里忽略冲突后推进整批位置。
+func (repository *PersistenceRepository) PersistLikeBatch(ctx context.Context, records []ConsumedLike) error {
+	if len(records) == 0 {
+		return nil
+	}
+	topicID := records[0].TopicID
+	inboxSlots := make([]string, 0, len(records))
+	eventSlots := make([]string, 0, len(records))
+	inboxValues := make([]any, 0, len(records)*9)
+	eventValues := make([]any, 0, len(records)*7)
+	positions := make(map[int32]int64)
+	for _, record := range records {
+		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
+			return errors.New("点赞批次消费位置无效或 Topic 身份不一致")
+		}
+		event := record.Event
+		inboxSlots = append(inboxSlots, "(?,?,?,?,?,?,?,?,?)")
+		inboxValues = append(inboxValues, event.EventID, event.RequestID, event.RequestHash, event.EventType,
+			event.UserID, event.RoomID, event.SessionID, time.UnixMilli(event.Timestamp).UTC(), string(record.RawJSON))
+		eventSlots = append(eventSlots, "(?,?,?,?,?,?,?)")
+		eventValues = append(eventValues, event.EventID, event.RoomID, event.SessionID, event.UserID,
+			event.EventType, time.UnixMilli(event.Timestamp).UTC(), event.ClickCount())
+		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
+	}
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		inboxSQL := "INSERT INTO consumer_inbox (event_id,request_id,request_hash,event_type,user_id,room_id,session_id,event_time,event_json) VALUES " + strings.Join(inboxSlots, ",")
+		if err := tx.Exec(inboxSQL, inboxValues...).Error; err != nil {
+			return fmt.Errorf("批量写点赞去重记录: %w", err)
+		}
+		eventSQL := "INSERT INTO interaction_events (event_id,room_id,session_id,user_id,event_type,created_at,click_count) VALUES " + strings.Join(eventSlots, ",")
+		if err := tx.Exec(eventSQL, eventValues...).Error; err != nil {
+			return fmt.Errorf("批量写点赞明细: %w", err)
+		}
+		return advanceLikeCheckpoints(tx, topicID, positions)
+	})
+}
+
+// advanceLikeCheckpoints 在业务事务内一次推进各分区位置；固定分区顺序减少锁顺序冲突。
+func advanceLikeCheckpoints(tx *gorm.DB, topicID string, positions map[int32]int64) error {
+	partitions := make([]int32, 0, len(positions))
+	for partition := range positions {
+		partitions = append(partitions, partition)
+	}
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
+	slots := make([]string, 0, len(partitions))
+	values := make([]any, 0, len(partitions)*4)
+	for _, partition := range partitions {
+		slots = append(slots, "(?,?,?,?)")
+		values = append(values, "live-persistence", topicID, partition, positions[partition])
+	}
+	query := "INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES " + strings.Join(slots, ",") +
+		" ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))"
+	return tx.Exec(query, values...).Error
 }
 
 // ValidatePersistenceStartup 核对数据库检查点与 Kafka 位移，防止以错误 Topic 继续消费。

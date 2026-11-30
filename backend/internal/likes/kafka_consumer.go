@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/TZ196/LiveStream_Go/backend/internal/config"
+	mysqlerror "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -16,7 +20,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// Consumer 在单个消费组中按每次一条记录顺序处理和提交。
+// Consumer 串行处理自己分区的记录；实时消费使用单条入口，Worker 使用批量入口。
 type Consumer struct {
 	client     *kgo.Client
 	topicID    string
@@ -25,6 +29,7 @@ type Consumer struct {
 	closeOnce  sync.Once
 	closed     chan struct{}
 	closeErr   error
+	buffered   atomic.Int64 // 已取出但还未完成本轮处理和位移提交的消息数。
 }
 
 // NewConsumer 创建一个消费组成员，并要求 live.events 已存在且有稳定 Topic UUID。
@@ -122,6 +127,218 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 			return processingErr
 		}
 	}
+}
+
+// persistenceBatch 归单个消费者调用所有，不跨轮复用；overflow 是字节边界处已取出的至多一条消息。
+type persistenceBatch struct {
+	records  []*kgo.Record
+	overflow *kgo.Record
+	started  time.Time
+	bytes    int
+	reason   string
+}
+
+// RunBatch 只供持久化组使用；ctx 停止新拉取，processing 约束停机时仍在收尾的批次。
+func (consumer *Consumer) RunBatch(ctx, processing context.Context, options config.WorkerBatch, repository *PersistenceRepository) error {
+	if consumer.group != "live-persistence" || repository == nil {
+		return errors.New("批量入口仅接受点赞持久化组和有效仓储")
+	}
+	if err := options.Validate(); err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		if err := consumer.runPersistenceBatch(ctx, processing, options, repository); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runPersistenceBatch 在一次所有权保护内处理主批和溢出消息，全部收尾后才允许再均衡。
+func (consumer *Consumer) runPersistenceBatch(ctx, processing context.Context, options config.WorkerBatch, repository *PersistenceRepository) error {
+	defer consumer.client.AllowRebalance()
+	defer consumer.buffered.Store(0)
+	batch, err := consumer.collectPersistenceBatch(ctx, options)
+	if err != nil || len(batch.records) == 0 {
+		return err
+	}
+	// 十秒从第一条入批开始计时，凑批、重试、逐条回退和提交都使用剩余时间。
+	batchCtx, cancel := context.WithDeadline(processing, batch.started.Add(10*time.Second))
+	defer cancel()
+	err = consumer.flushPersistenceBatch(batchCtx, batch.records, repository)
+	if err == nil && batch.overflow != nil {
+		// 不能带着已拉取的消息释放分区；边界处的一条在同一预算内单独收尾。
+		err = consumer.flushPersistenceBatch(batchCtx, []*kgo.Record{batch.overflow}, repository)
+	}
+	slog.Debug("worker_batch_finished", "group", consumer.group, "records", len(batch.records), "bytes", batch.bytes,
+		"trigger", batch.reason, "overflow", batch.overflow != nil, "completed", err == nil, "duration", time.Since(batch.started))
+	return err
+}
+
+// collectPersistenceBatch 收到第一条才启动唯一凑批期限；数量、时间和字节任一满足即返回。
+func (consumer *Consumer) collectPersistenceBatch(ctx context.Context, options config.WorkerBatch) (persistenceBatch, error) {
+	batch := persistenceBatch{records: make([]*kgo.Record, 0, options.Size)}
+	first, err := consumer.pollPersistenceRecord(ctx)
+	if err != nil || first == nil {
+		return batch, err
+	}
+	batch.started = time.Now()
+	batch.records = append(batch.records, first)
+	batch.bytes = persistenceRecordBytes(first)
+	consumer.buffered.Store(1)
+	if options.Size == 1 {
+		batch.reason = "count"
+		return batch, nil
+	}
+	if batch.bytes >= options.MaxBytes {
+		// 超大的单条消息仍交给既有解码或坏消息规则，不能丢弃或无限等待。
+		batch.reason = "bytes"
+		return batch, nil
+	}
+	deadline := batch.started.Add(options.Wait)
+	collection, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for {
+		if !deadline.After(time.Now()) {
+			batch.reason = "time"
+			return batch, nil
+		}
+		record, err := consumer.pollPersistenceRecord(collection)
+		if err != nil {
+			return batch, err
+		}
+		if record == nil {
+			batch.reason = "time"
+			if ctx.Err() != nil {
+				batch.reason = "shutdown"
+			}
+			return batch, nil
+		}
+		size := persistenceRecordBytes(record)
+		if batch.bytes+size > options.MaxBytes {
+			batch.overflow = record
+			batch.reason = "bytes"
+			consumer.buffered.Store(int64(len(batch.records) + 1))
+			return batch, nil
+		}
+		batch.records = append(batch.records, record)
+		batch.bytes += size
+		consumer.buffered.Store(int64(len(batch.records)))
+		if len(batch.records) >= options.Size {
+			batch.reason = "count"
+			return batch, nil
+		}
+		if batch.bytes >= options.MaxBytes {
+			batch.reason = "bytes"
+			return batch, nil
+		}
+	}
+}
+
+// pollPersistenceRecord 只从 SDK 取一条；期望的期限或取消返回空值，真正的 Broker 错误仍传出。
+func (consumer *Consumer) pollPersistenceRecord(ctx context.Context) (*kgo.Record, error) {
+	for {
+		fetches := consumer.client.PollRecords(ctx, 1)
+		for _, failure := range fetches.Errors() {
+			if ctx.Err() == nil || !errors.Is(failure.Err, ctx.Err()) {
+				return nil, fmt.Errorf("Kafka 批量拉取失败: %w", failure.Err)
+			}
+		}
+		records := fetches.Records()
+		if len(records) > 0 {
+			return records[0], nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+	}
+}
+
+// persistenceRecordBytes 计算消息实际内容字节，SDK 对象和网络缓冲另有开销。
+func persistenceRecordBytes(record *kgo.Record) int {
+	size := len(record.Key) + len(record.Value)
+	for _, header := range record.Headers {
+		size += len(header.Key) + len(header.Value)
+	}
+	return size
+}
+
+// flushPersistenceBatch 正常路径批量写入并一次提交各分区位置，只有明确的数据问题才退回单条。
+func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.Record, repository *PersistenceRepository) error {
+	records := make([]ConsumedLike, 0, len(raw))
+	for _, record := range raw {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		decoded, err := DecodeLikeRecord(record, consumer.topicID)
+		if err != nil {
+			return consumer.persistIndividually(ctx, raw, repository)
+		}
+		records = append(records, decoded)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := repository.PersistLikeBatch(ctx, records)
+		if err == nil {
+			// CommitRecords 按 Topic/分区取批内最高已完成位置，不使用整批最后一条代替全部分区。
+			if err := consumer.client.CommitRecords(ctx, raw...); err != nil {
+				return fmt.Errorf("批量提交点赞位移: %w", err)
+			}
+			consumer.buffered.Add(-int64(len(raw)))
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if persistenceNeedsSingle(err) {
+			return consumer.persistIndividually(ctx, raw, repository)
+		}
+		if attempt == 3 {
+			return fmt.Errorf("点赞批量写库重试耗尽，保留未完成位移: %w", err)
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return errors.New("点赞批次未完成")
+}
+
+// persistenceNeedsSingle 只对重复键和明确数据约束错误拆批，断连、死锁或表结构故障不拆成大量请求。
+func persistenceNeedsSingle(err error) bool {
+	var failure *mysqlerror.MySQLError
+	if !errors.As(err, &failure) {
+		return false
+	}
+	switch failure.Number {
+	case 1062, 1264, 1292, 1366, 1406, 1452, 3819:
+		return true
+	default:
+		return false
+	}
+}
+
+// persistIndividually 按原顺序核对重复和冲突，每完成一条才提交该条位置，不越过失败记录。
+func (consumer *Consumer) persistIndividually(ctx context.Context, raw []*kgo.Record, repository *PersistenceRepository) error {
+	for _, record := range raw {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		decoded, err := DecodeLikeRecord(record, consumer.topicID)
+		if err != nil {
+			return fmt.Errorf("%w: Kafka 事件无效: %v", ErrRecoveryBlocked, err)
+		}
+		if err := repository.PersistLike(ctx, decoded); err != nil {
+			return err
+		}
+		if err := consumer.client.CommitRecords(ctx, record); err != nil {
+			return fmt.Errorf("回退处理提交点赞位移: %w", err)
+		}
+		consumer.buffered.Add(-1)
+	}
+	return nil
 }
 
 // Close 供独立维护任务做短预算收尾；常驻进程统一使用 CloseContext。

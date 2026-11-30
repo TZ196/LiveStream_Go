@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	mysqlerror "github.com/go-sql-driver/mysql"
@@ -124,6 +126,66 @@ func (repository *Repository) Persist(ctx context.Context, record Record) error 
 		}
 		return advanceCheckpoint(tx, record.TopicID, record.Partition, record.NextOffset)
 	})
+}
+
+// PersistBatch 正常路径只执行多行明细插入与多分区检查点更新；两者共用一笔事务。
+// 重复键、非法事件等错误保留原类型，由消费者回滚后沿既有单条规则核对或隔离。
+func (repository *Repository) PersistBatch(ctx context.Context, records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	topicID := records[0].TopicID
+	rows := make([]Message, 0, len(records))
+	positions := make(map[int32]int64)
+	for _, record := range records {
+		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
+			return errors.New("弹幕批次消费位置无效或 Topic 身份不一致")
+		}
+		event := record.Event
+		createdAt := time.UnixMilli(event.Timestamp).UTC()
+		if createdAt.Year() < 1000 || createdAt.Year() > 9999 {
+			return fmt.Errorf("%w: 事件时间超出 MySQL 日期范围", ErrInvalidEvent)
+		}
+		userID, userErr := strconv.ParseUint(event.UserID, 10, 64)
+		roomID, roomErr := strconv.ParseUint(event.RoomID, 10, 64)
+		sessionID, sessionErr := strconv.ParseUint(event.SessionID, 10, 64)
+		if userErr != nil || roomErr != nil || sessionErr != nil || userID == 0 || roomID == 0 || sessionID == 0 {
+			return fmt.Errorf("%w: 事件身份编号无效", ErrInvalidEvent)
+		}
+		var receivedAt *time.Time
+		if event.ServerReceivedAt > 0 {
+			value := time.UnixMilli(event.ServerReceivedAt).UTC()
+			receivedAt = &value
+		}
+		rows = append(rows, Message{EventID: event.EventID, RequestID: event.RequestID, RequestHash: event.RequestHash,
+			UserID: userID, Username: event.Payload.Username, RoomID: roomID, SessionID: sessionID,
+			Content: event.Payload.Content, ModerationVersion: event.ModerationVersion, CreatedAt: createdAt, ServerReceivedAt: receivedAt})
+		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
+	}
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return fmt.Errorf("批量写弹幕明细: %w", err)
+		}
+		return advanceCheckpoints(tx, topicID, positions)
+	})
+}
+
+// advanceCheckpoints 在业务事务内批量推进本组分区位置，使用固定分区顺序并禁止回退。
+func advanceCheckpoints(tx *gorm.DB, topicID string, positions map[int32]int64) error {
+	partitions := make([]int32, 0, len(positions))
+	for partition := range positions {
+		partitions = append(partitions, partition)
+	}
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
+	slots := make([]string, 0, len(partitions))
+	values := make([]any, 0, len(partitions)*4)
+	for _, partition := range partitions {
+		slots = append(slots, "(?,?,?,?)")
+		values = append(values, PersistenceGroup, topicID, partition, positions[partition])
+	}
+	query := "INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES " + strings.Join(slots, ",") +
+		" ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))"
+	return tx.Exec(query, values...).Error
 }
 
 // advanceCheckpoint 必须与本条业务写入或异常隔离共用事务。

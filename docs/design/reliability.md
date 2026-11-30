@@ -44,7 +44,7 @@ AC 使用 rune Trie、Failure Link 和输出传播，启动后只读并发扫描
 
 实时组分发后推进独立 Redis next_offset，再提交本组 Kafka 位移。该进度用于 Topic 身份和重放检查，不是数值投影。Kafka 已提交而本地进度丢失时允许沿已提交位置继续尽力推送，通过 SQL 历史补查；禁止将这一规则套用于点赞计数。旧场次迟到事件仍落库，不能进入新场次连接。
 
-Worker 直接用 danmaku_messages 的两个唯一约束去重，核对完整冻结事件，明细与本组 checkpoint 在同一事务成功后才提交 Kafka。若 offset=100 处理完成，保存 next_offset=101。SQL 领先 Kafka 的正常重复窗口可安全重放；Kafka 超过 SQL 检查点、Topic 身份改变或所需日志过期时阻止消费，不自动跳到 latest。弹幕每条记录最多三次尝试，共用十秒期限，失败间等待 200、400 毫秒；永久格式错误、事件冲突及明确数据约束错误写入 failed_events 后继续处理下一条。依赖故障仍停止本组并退避重开。无新增审核组、死信 Topic 或自动修复服务。
+Worker 直接用 danmaku_messages 的两个唯一约束去重，核对完整冻结事件，明细与本组 checkpoint 在同一事务成功后才提交 Kafka。若 offset=100 处理完成，保存 next_offset=101。SQL 领先 Kafka 的正常重复窗口可安全重放；Kafka 超过 SQL 检查点、Topic 身份改变或所需日志过期时阻止消费，不自动跳到 latest。弹幕实时组仍按单条十秒期限、最多三次尝试处理。Worker 正常批量写入，遇重复或明确数据错误才逐条回退；批次及回退共用从首条入批起的十秒期限，有限重试间等待 200、400 毫秒。永久格式错误、事件冲突及明确数据约束错误沿用 failed_events 隔离后继续处理。依赖故障仍停止本组并退避重开。无新增审核组、死信 Topic 或自动修复服务。
 
 弹幕两个组分别以 (consumer_group,topic_id,partition_id,record_offset) 唯一登记原始记录、完整哈希、尝试次数和错误摘要。Worker 隔离记录与自己的 next_offset 共用 MySQL 事务；实时组独立保存隔离记录、推进 Redis 分发位置，再提交本组 Kafka 位移，不写 Worker 检查点。任一步失败保留 Kafka 位移；重放核对原始内容，不重复新增或覆盖人工处置状态。正常大小消息保留完整原文，超长非法值的截断边界见[数据设计](database.md#消费与恢复表)。隔离只处理已明确定位的单条永久错误，不能用来解除 Topic 身份、日志缺口和恢复依据不足的保护。
 
@@ -102,13 +102,17 @@ CHECKING、READY、RECOVERING、BLOCKED 是点赞的内存状态。普通 API �
 
 ## Worker 事务与失败分类
 
-先看 [点赞 `PersistLike`](../../backend/internal/likes/persistence.go) 和[弹幕 `Persist`](../../backend/internal/danmaku/persistence.go)怎样在同一事务内写业务和检查点，再看 [Worker 回调](../../backend/cmd/worker/main.go)及消费者何时提交 Kafka 位移。两种业务的去重表不同，不能只看函数名就假设相同实现。
+先看 [点赞 `PersistLikeBatch`](../../backend/internal/likes/persistence.go) 和[弹幕 `PersistBatch`](../../backend/internal/danmaku/persistence.go)怎样批量写业务和检查点，再看 [Worker 组装](../../backend/cmd/worker/main.go)及消费者何时提交 Kafka 位移。原单条方法保留，供异常回退核对。两种业务的去重表不同，不能只看函数名就假设相同实现。
 
-Worker 以 event_id 在 consumer_inbox 中去重，点赞业务表必须有 event_id 唯一索引，并在同一 MySQL 事务内写入该批次的 click_count 及该分区 next_offset 检查点。重复事件需比较指纹，匹配才跳过业务写入；冲突事件隔离。事务成功后才提交 Kafka 位移；Kafka 提交失败可重新消费，数据库去重保证业务不重复。
+Worker 以 event_id 在 consumer_inbox 中去重，点赞业务表必须有 event_id 唯一索引，并在同一 MySQL 事务内写入该批次的 click_count 及该分区 next_offset 检查点。重复事件需比较指纹，匹配才跳过业务写入；点赞冲突沿用停止本组处理的规则，弹幕按原有流程可靠隔离。事务成功后才提交 Kafka 位移；Kafka 提交失败不撤销已成功事务，后续消费仍需按原身份核对。
+
+正常批次使用多行 INSERT，业务与涉及分区的最大 next_offset 在同一事务完成。重复键或明确永久数据错误导致整笔事务回滚后，按原消费顺序逐条核对；已完成的前缀可逐条提交，不能跨过失败记录。位移提交本身失败不重试业务事务，而是结束本次消费会话，保留已成功的数据库结果。凑批到期是刷新信号，不能被误判成 Kafka 拉取故障。
+
+停止信号先取消新拉取，已取批次使用独立的处理生命周期；进程共享退出期限到达会取消处理 Context，且仍须观察真实任务完成后才关闭连接池。主批在字节边界多取的一条与主批共用剩余预算，收尾之前不释放分区。缓冲放弃时没有提交其未完成位置，不能将内存入队视作持久化证明。首次 Kafka 提交位置缺失等既有启动保护规则保持原样，没有新增自动跳过恢复保护的路径。
 
 | 故障 | 处理及位移 |
 | --- | --- |
-| MySQL 不可用、连接断开、可重试死锁 | 回滚且不推进位移；弹幕先在单条十秒预算内最多尝试三次，随后本组停止并退避三秒重开；点赞沿用原实现，不把正常事件送入死信 |
+| MySQL 不可用、连接断开、可重试死锁 | Worker 在整批十秒剩余预算内最多尝试三次，失败回滚且不推进位移，再停止本组并退避三秒重开；API 弹幕实时组继续使用原单条期限。临时依赖故障不拆成大量逐条写入，也不送入隔离表 |
 | 已验证永久不合法的格式、未知 schema_version、事件指纹冲突 | 弹幕有限重试后可靠隔离，再提交本组位置；点赞仍停止本业务组并告警，不推进未处理位移 |
 | 隔离记录保存失败 | 不提交、不跳过，按数据库故障处理 |
 | Redis 实时处理失败 | 不推进实时位移；影响写能力时拒绝新准入，不自动切换直接广播 |
