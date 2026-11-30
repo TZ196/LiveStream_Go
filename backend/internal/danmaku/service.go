@@ -156,9 +156,12 @@ func (service *Service) Submit(ctx context.Context, userID, roomID, sessionID, r
 	default:
 		return Event{}, failure("DANMAKU_UNAVAILABLE", "弹幕请求状态无效", true)
 	}
-	// 提交结束后条件释放本次执行权，冻结内容仍留给原请求重试。
+	// 剩余预算内尽力释放本次执行权。取消后保留冻结事件，由既有 15 秒执行权租期兜底。
 	defer func() {
-		finish, cancel := context.WithTimeout(context.Background(), time.Second)
+		if ctx.Err() != nil {
+			return
+		}
+		finish, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		_ = service.Store.Change(finish, candidate, owner, "release", "", "")
 	}()
@@ -202,15 +205,14 @@ func (service *Service) Submit(ctx context.Context, userID, roomID, sessionID, r
 	beforePublish := time.Now()
 	err = service.publisher.Publish(ctx, event)
 	service.Metrics.Publish.Observe(time.Since(beforePublish).Seconds())
-	// 客户端可能已断开，用独立的短超时完成请求登记的收尾。
-	finish, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
 	if err != nil {
 		// Kafka 的结果仍未知。只释放这次处理权，保留冻结事件供同一个请求重试。
-		_ = service.Store.Change(finish, event, owner, "release", "", "")
 		service.Metrics.Results.WithLabelValues("unconfirmed").Inc()
 		return Event{}, &Fault{Code: "REQUEST_IN_PROGRESS", Message: "弹幕结果尚未确认，请保留原请求", Pending: true, Retryable: true, RetryAfter: 1000}
 	}
+	// Kafka 已确认时，缓存收尾只能使用请求的剩余预算，不能再额外延长整个提交。
+	finish, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
 	if err := service.Store.Change(finish, event, owner, "accept", string(raw), event.ModerationVersion); err != nil {
 		// Kafka 已确认接受。Redis 标记回写失败只记指标，客户端仍应收到本次接受结果。
 		service.Metrics.Results.WithLabelValues("accepted_cache_failed").Inc()

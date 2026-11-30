@@ -134,7 +134,7 @@ func closeCode(reason string) int {
 		return 4004
 	case "shutdown":
 		return websocket.CloseServiceRestart
-	case "lease_expired", "ownership_unavailable", "queue_full", "write_timeout":
+	case "lease_expired", "ownership_unavailable", "queue_full", "write_timeout", "join_timeout":
 		return websocket.CloseTryAgainLater
 	default:
 		return 0
@@ -196,8 +196,9 @@ func (m *Manager) sendRoomFrame(view *audience, clients []*connection, msg *outb
 }
 
 // writeLoop 独占常规写入。退出后由同一协程从房间摘除连接，再关闭 Socket。
-func (c *connection) writeLoop(initial []byte) {
+func (c *connection) writeLoop(initial []byte, joinDeadline time.Time, initialWritten chan<- error) {
 	reason := "peer_closed"
+	joining := true
 	// 写循环任一路径退出时都停用连接，并保留本次关闭原因。
 	defer func() { c.stop(reason) }()
 	// 写循环通过此函数设置最短有效期限，串行发送数据或 Ping 帧。
@@ -206,10 +207,16 @@ func (c *connection) writeLoop(initial []byte) {
 			return false
 		}
 		deadline := time.Now().Add(5 * time.Second)
+		if joining && joinDeadline.Before(deadline) {
+			deadline = joinDeadline
+		}
 		if lease := c.leaseDeadline(); lease.Before(deadline) {
 			deadline = lease
 		}
-		_ = c.socket.SetWriteDeadline(deadline)
+		if err := c.socket.SetWriteDeadline(deadline); err != nil {
+			reason = "write_error"
+			return false
+		}
 		err := c.socket.WriteMessage(kind, data)
 		if err == nil {
 			return true
@@ -222,8 +229,11 @@ func (c *connection) writeLoop(initial []byte) {
 		return false
 	}
 	if !write(websocket.TextMessage, initial) {
+		initialWritten <- errors.New("首屏发送失败")
 		return
 	}
+	joining = false
+	initialWritten <- nil
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	lease := time.NewTimer(time.Until(c.leaseDeadline()))

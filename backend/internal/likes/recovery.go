@@ -54,7 +54,7 @@ func (recovery *Recovery) Check(ctx context.Context) (*ProjectionRepository, *Pr
 	if err != nil {
 		return nil, nil, err
 	}
-	defer admin.Close()
+	defer func() { _ = admin.CloseContext(ctx) }()
 	if err = admin.requireInactive(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -136,7 +136,7 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	if err != nil {
 		return nil, nil, err
 	}
-	defer realtime.Close()
+	defer func() { _ = realtime.CloseContext(ctx) }()
 	if err = realtime.requireInactive(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -144,7 +144,7 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	if err != nil {
 		return nil, nil, err
 	}
-	defer worker.Close()
+	defer func() { _ = worker.CloseContext(ctx) }()
 	if worker.topicID != realtime.topicID {
 		return nil, nil, fmt.Errorf("%w: Topic 身份不一致", ErrRecoveryBlocked)
 	}
@@ -172,8 +172,12 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	// 启用切换前失败时只清理本次临时版本，已经开始切换则保留可核对的数据。
 	defer func() {
 		if !complete && !activationStarted {
+			// 调用预算耗尽后不另开清理预算；未启用版本不会影响当前计数，残留交由后续维护。
+			if ctx.Err() != nil {
+				return
+			}
 			// 只清理本次创建且未启用的随机前缀，原投影始终保留。
-			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			var cursor uint64
 			for {

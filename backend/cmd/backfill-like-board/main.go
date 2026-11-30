@@ -12,7 +12,6 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/config"
 	"github.com/TZ196/LiveStream_Go/backend/internal/database"
 	"github.com/TZ196/LiveStream_Go/backend/internal/likes"
-	"github.com/redis/go-redis/v9"
 )
 
 // main 监听终止信号，为点赞榜单补建传递取消上下文并报告结果。
@@ -47,7 +46,7 @@ func run(ctx context.Context) error {
 	if err = database.CheckSchema(ctx, db); err != nil {
 		return err
 	}
-	client := redis.NewClient(&redis.Options{Addr: likesConfig.RedisAddr})
+	client := database.NewRedisClient(likesConfig.RedisAddr)
 	defer client.Close()
 	repo, err := likes.NewProjectionRepository(client, likesConfig.ProjectionEpoch)
 	if err != nil {

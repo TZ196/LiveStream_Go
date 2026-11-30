@@ -21,6 +21,9 @@ type Consumer struct {
 	topicID    string
 	group      string
 	partitions []int32
+	closeOnce  sync.Once
+	closed     chan struct{}
+	closeErr   error
 	metrics    *Metrics
 }
 
@@ -43,32 +46,37 @@ func newKafkaClient(ctx context.Context, brokers []string, group string, opts ..
 	if err != nil {
 		return nil, err
 	}
+	consumer := &Consumer{client: client, group: group, closed: make(chan struct{})}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = consumer.CloseContext(ctx)
+		}
+	}()
 	request := kmsg.NewPtrMetadataRequest()
 	name := Topic
 	request.Topics = []kmsg.MetadataRequestTopic{{Topic: &name}}
 	response, err := request.RequestWith(ctx, client)
 	if err != nil {
-		client.Close()
 		return nil, fmt.Errorf("获取 Kafka Topic 元数据: %w", err)
 	}
 	if len(response.Topics) != 1 || response.Topics[0].ErrorCode != 0 || response.Topics[0].TopicID == [16]byte{} {
-		client.Close()
 		return nil, errors.New("Kafka Topic 不存在或缺少稳定 UUID")
 	}
 	topicID := uuid.UUID(response.Topics[0].TopicID).String()
 	if len(response.Topics[0].Partitions) != 16 {
-		client.Close()
 		return nil, errors.New("live.danmaku 分区数必须为 16，变更需要迁移")
 	}
 	partitions := make([]int32, 0, 16)
 	for _, part := range response.Topics[0].Partitions {
 		if part.ErrorCode != 0 {
-			client.Close()
 			return nil, errors.New("Kafka 分区元数据不可用")
 		}
 		partitions = append(partitions, part.Partition)
 	}
-	return &Consumer{client: client, topicID: topicID, group: group, partitions: partitions}, nil
+	consumer.topicID, consumer.partitions = topicID, partitions
+	initialized = true
+	return consumer, nil
 }
 
 // TopicID 返回消费者绑定的 Kafka Topic UUID。
@@ -174,8 +182,30 @@ func (consumer *Consumer) observeFailure(result string) {
 	}
 }
 
-// Close 释放消费组连接，调用前应取消 Run 的上下文。
-func (consumer *Consumer) Close() { consumer.client.Close() }
+// Close 供独立维护任务做短预算收尾；常驻进程统一使用 CloseContext。
+func (consumer *Consumer) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = consumer.CloseContext(ctx)
+}
+
+// CloseContext 必须在 Run 退出后调用；先有限等待离组，再关闭 SDK。
+func (consumer *Consumer) CloseContext(ctx context.Context) error {
+	consumer.closeOnce.Do(func() {
+		go func() {
+			consumer.client.AllowRebalance()
+			consumer.closeErr = consumer.client.LeaveGroupContext(ctx)
+			consumer.client.Close()
+			close(consumer.closed)
+		}()
+	})
+	select {
+	case <-consumer.closed:
+		return consumer.closeErr
+	case <-ctx.Done():
+		return fmt.Errorf("consumer group=%s: %w", consumer.group, ctx.Err())
+	}
+}
 
 // CommittedOffsets 读取消费组的已提交位置；-1 表示该分区尚无位置。
 func (consumer *Consumer) CommittedOffsets(ctx context.Context) (map[int32]int64, error) {
@@ -270,12 +300,12 @@ func OpenConsumerGroup(ctx context.Context, brokers []string, name string, size 
 	for i := 0; i < size; i++ {
 		member, err := NewConsumer(ctx, brokers, name)
 		if err != nil {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, err
 		}
 		group.members = append(group.members, member)
 		if member.TopicID() != group.members[0].TopicID() {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, errors.New("创建消费组期间 Topic 身份改变")
 		}
 	}
@@ -297,12 +327,12 @@ func OpenConsumerGroup(ctx context.Context, brokers []string, name string, size 
 				}
 			}
 			if rangeErr != nil {
-				group.Close()
+				_ = group.CloseContext(ctx)
 				return nil, rangeErr
 			}
 			ends, endErr := first.logOffsets(ctx, -1)
 			if endErr != nil {
-				group.Close()
+				_ = group.CloseContext(ctx)
 				return nil, endErr
 			}
 			for partition, offset := range offsets {
@@ -314,17 +344,17 @@ func OpenConsumerGroup(ctx context.Context, brokers []string, name string, size 
 			if err == nil {
 				return group, nil
 			}
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, fmt.Errorf("消费组 %s 恢复检查: %w", name, err)
 		}
 		// 新 Broker 的组协调器可能晚于 Topic 就绪，只在启动预算内重试临时错误。
 		if !kerr.IsRetriable(err) {
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
-			group.Close()
+			_ = group.CloseContext(ctx)
 			return nil, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
@@ -356,11 +386,20 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	return cause
 }
 
-// Close 在全组退出后释放各成员及其分区所有权。
+// Close 供维护任务关闭组资源；常驻进程传入共享退出预算。
 func (group *ConsumerGroup) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = group.CloseContext(ctx)
+}
+
+// CloseContext 顺序释放组内成员，所有成员消耗同一个剩余预算。
+func (group *ConsumerGroup) CloseContext(ctx context.Context) error {
+	var result error
 	for _, member := range group.members {
-		member.Close()
+		result = errors.Join(result, member.CloseContext(ctx))
 	}
+	return result
 }
 
 // ObserveLag 在组运行期间只查询进度，不改变组位置。

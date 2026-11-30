@@ -19,18 +19,21 @@ type roomMember struct {
 }
 
 // ConfigureOwnership 在 API 开始监听前设置归属仓库和实际连接配额。
-func (m *Manager) ConfigureOwnership(client *redis.Client, connectionLimit int) {
+func (m *Manager) ConfigureOwnership(client *redis.Client, connectionLimit int, joinTimeout time.Duration) {
 	m.ownership = &ownershipStore{redis: client}
 	m.connectionLimit = connectionLimit
+	m.joinTimeout = joinTimeout
 }
 
 // reserveConnection 和停机共用准入锁。名额从握手开始保留到读写协程退出。
-func (m *Manager) reserveConnection(userID string) int {
-	m.admission.RLock()
-	defer m.admission.RUnlock()
+func (m *Manager) reserveConnection(ctx context.Context, userID string) int {
+	if err := m.beginRoomRead(ctx); err != nil {
+		return 503
+	}
+	defer m.endRoomRead()
 	m.presenceMu.Lock()
 	defer m.presenceMu.Unlock()
-	if m.stopping || m.ownership == nil || m.heldConnections >= m.connectionLimit {
+	if m.stopping.Load() || m.ownership == nil || m.heldConnections >= m.connectionLimit {
 		return 503
 	}
 	if _, pending := m.handshakes[userID]; pending {

@@ -26,11 +26,13 @@ type RecentRecovery struct {
 	stopped    bool
 	running    map[string]bool
 	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	closed     chan struct{}
 }
 
 // NewRecentRecovery 使用父上下文建立回填管理器，限制不同场次的并发恢复数量。
 func NewRecentRecovery(ctx context.Context, store *RecentStore, repository *Repository, brokers []string) *RecentRecovery {
-	return &RecentRecovery{ctx: ctx, store: store, repository: repository, brokers: brokers, slots: make(chan struct{}, 4), running: make(map[string]bool)}
+	return &RecentRecovery{ctx: ctx, store: store, repository: repository, brokers: brokers, slots: make(chan struct{}, 4), running: make(map[string]bool), closed: make(chan struct{})}
 }
 
 // Trigger 合并本进程内重复请求，后台任务受 API 生命周期约束。
@@ -63,12 +65,27 @@ func (recovery *RecentRecovery) Trigger(room, session string) {
 	}()
 }
 
-// Close 停止接受新的回填任务，并等待已启动任务在原期限内结束。
+// Close 供独立调用收尾；进程关闭使用共享预算的 CloseContext。
 func (recovery *RecentRecovery) Close() {
-	recovery.mu.Lock()
-	recovery.stopped = true
-	recovery.mu.Unlock()
-	recovery.wg.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	_ = recovery.CloseContext(ctx)
+}
+
+// CloseContext 先禁止新 Add，再观察已有任务真实结束；超时不释放它们仍使用的客户端。
+func (recovery *RecentRecovery) CloseContext(ctx context.Context) error {
+	recovery.closeOnce.Do(func() {
+		recovery.mu.Lock()
+		recovery.stopped = true
+		recovery.mu.Unlock()
+		go func() { recovery.wg.Wait(); close(recovery.closed) }()
+	})
+	select {
+	case <-recovery.closed:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("recent recovery tasks=%d: %w", len(recovery.slots), ctx.Err())
+	}
 }
 
 //go:embed lua/recent_finish.lua
@@ -101,7 +118,11 @@ func (recovery *RecentRecovery) Recover(ctx context.Context, room, session strin
 	}
 	// 返回时仅清理仍属于本令牌的恢复锁和临时集合。
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		// 取消后由原 TTL 回收，清理不能重新申请独立预算拖长回填或进程退出。
+		if ctx.Err() != nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		_ = releaseRecentRecovery.Run(cleanup, recovery.store.client, []string{lock, temp}, token).Err()
 	}()
@@ -133,7 +154,8 @@ func (recovery *RecentRecovery) Recover(ctx context.Context, room, session strin
 	if err != nil {
 		return err
 	}
-	defer consumer.Close()
+	// 元数据客户端不处理业务；其关闭同样只消耗回填剩余时间。
+	defer func() { _ = consumer.CloseContext(ctx) }()
 	targets, err := consumer.logOffsets(ctx, -1)
 	if err != nil {
 		return err

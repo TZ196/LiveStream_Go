@@ -191,8 +191,11 @@ func (s *ownershipStore) claim(parent context.Context, next ownershipRecord, pro
 }
 
 // release 条件释放本连接的有效归属，保留短期观看凭据供普通掉线恢复。
-func (s *ownershipStore) release(owner ownershipRecord) {
-	ctx, cancel := context.WithTimeout(context.Background(), ownerRedisTimeout)
+func (s *ownershipStore) release(parent context.Context, owner ownershipRecord) {
+	if parent.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, ownerRedisTimeout)
 	defer cancel()
 	// 失败时靠原租约过期回收，清理路径不会为失联的 Redis 长时间占住名额。
 	_ = releaseOwner.Run(ctx, s.redis, []string{ownerKey(owner.UserID)}, owner.RunID,

@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,6 +34,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	cfg.ShutdownTimeout, err = config.LoadShutdownTimeout()
+	if err != nil {
+		return err
+	}
 	likeConfig, err := config.LoadLikes()
 	if err != nil {
 		return err
@@ -51,20 +57,23 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer database.Close(db)
 	if err := database.CheckSchema(startup, db); err != nil {
-		return err
+		return errors.Join(err, database.Close(db))
 	}
 	metrics := danmaku.NewMetrics()
 	stopMetrics := startWorkerMetrics(metrics)
-	defer stopMetrics()
 	var workers sync.WaitGroup
+	var running atomic.Int32
+	var likeLeftover *likes.ConsumerGroup
+	var danmakuLeftover *danmaku.ConsumerGroup
 	if likeConfig.Enabled {
 		repository := likes.NewPersistenceRepository(db)
 		workers.Add(1)
+		running.Add(1)
 		// 点赞持久化组独立运行与重试，结束时通知 Worker 等待者。
 		go func() {
 			defer workers.Done()
+			defer running.Add(-1)
 			for ctx.Err() == nil {
 				check, cancel := context.WithTimeout(ctx, 15*time.Second)
 				group, err := likes.OpenConsumerGroup(check, likeConfig.Brokers, "live-persistence", likeConfig.PersistenceConsumers, repository.ValidatePersistenceStartup)
@@ -73,7 +82,17 @@ func run() error {
 					metrics.Consumer.WithLabelValues("live-persistence").Set(1)
 					slog.Info("persistence_consumer_running", "group", "live-persistence", "state", "RUNNING")
 					err = group.Run(ctx, repository.PersistLike)
-					group.Close()
+					if ctx.Err() != nil {
+						likeLeftover = group
+						return
+					}
+					closing, done := context.WithTimeout(ctx, 5*time.Second)
+					err = errors.Join(err, group.CloseContext(closing))
+					done()
+					if ctx.Err() != nil {
+						likeLeftover = group
+						return
+					}
 				}
 				metrics.Consumer.WithLabelValues("live-persistence").Set(0)
 				if ctx.Err() != nil {
@@ -95,9 +114,11 @@ func run() error {
 	if danmakuConfig.Enabled {
 		repository := danmaku.NewRepository(db)
 		workers.Add(1)
+		running.Add(1)
 		// 弹幕持久化组独立运行与隔离异常，结束时通知 Worker 等待者。
 		go func() {
 			defer workers.Done()
+			defer running.Add(-1)
 			for ctx.Err() == nil {
 				check, cancel := context.WithTimeout(ctx, 15*time.Second)
 				group, err := danmaku.OpenConsumerGroup(check, danmakuConfig.Brokers, danmaku.PersistenceGroup, danmakuConfig.PersistenceConsumers, repository.ValidateCheckpoint)
@@ -112,7 +133,17 @@ func run() error {
 						}
 						return err
 					}, repository.Quarantine, metrics)
-					group.Close()
+					if ctx.Err() != nil {
+						danmakuLeftover = group
+						return
+					}
+					closing, done := context.WithTimeout(ctx, 5*time.Second)
+					err = errors.Join(err, group.CloseContext(closing))
+					done()
+					if ctx.Err() != nil {
+						danmakuLeftover = group
+						return
+					}
 				}
 				if ctx.Err() != nil {
 					return
@@ -130,7 +161,38 @@ func run() error {
 			}
 		}()
 	}
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
 	<-ctx.Done()
-	workers.Wait()
+	shutdown, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+	defer cancelShutdown()
+	completed := []string{}
+	var cleanupErr error
+	if err := stopMetrics(shutdown); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		completed = append(completed, "metrics")
+	}
+	select {
+	case <-done:
+		completed = append(completed, "persistence")
+	case <-shutdown.Done():
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("worker tasks=%d: %w", running.Load(), shutdown.Err()))
+	}
+	// 只有所有事务任务真实结束后，才允许关闭组和共享数据库连接池。
+	if cleanupErr == nil && likeLeftover != nil {
+		cleanupErr = errors.Join(cleanupErr, likeLeftover.CloseContext(shutdown))
+	}
+	if cleanupErr == nil && danmakuLeftover != nil {
+		cleanupErr = errors.Join(cleanupErr, danmakuLeftover.CloseContext(shutdown))
+	}
+	if cleanupErr != nil {
+		slog.Error("shutdown_incomplete", "completed", completed, "remaining_tasks", running.Load(), "shared_dependencies_retained", true, "error", cleanupErr)
+		return cleanupErr
+	}
+	if err := database.Close(db); err != nil {
+		return err
+	}
+	slog.Info("worker_stopped", "completed", completed)
 	return nil
 }

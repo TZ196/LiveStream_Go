@@ -3,6 +3,7 @@ package realtime
 import (
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -106,13 +107,18 @@ func newDeliveryMetrics(m *Manager) *deliveryMetrics {
 
 // MetricsHandler 输出本实例的指标。抓取待发年龄只读时间戳，即使场次锁忙也能观察积压。
 func (m *Manager) MetricsHandler() http.Handler {
-	// 抓取时合并实时投递指标和已启用弹幕业务的独立注册表。
+	var once sync.Once
+	var handler http.Handler
+	// 业务依赖在监听前全部组装；首次抓取冻结注册表，后续请求共享同一并发配额。
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		registries := prometheus.Gatherers{m.metrics.registry}
-		if service := m.danmaku.Load(); service != nil {
-			registries = append(registries, service.Metrics.Registry)
-		}
-		promhttp.HandlerFor(registries, promhttp.HandlerOpts{}).ServeHTTP(writer, request)
+		once.Do(func() {
+			registries := prometheus.Gatherers{m.metrics.registry}
+			if service := m.danmaku.Load(); service != nil {
+				registries = append(registries, service.Metrics.Registry)
+			}
+			handler = promhttp.HandlerFor(registries, promhttp.HandlerOpts{Timeout: time.Second, MaxRequestsInFlight: 2})
+		})
+		handler.ServeHTTP(writer, request)
 	})
 }
 

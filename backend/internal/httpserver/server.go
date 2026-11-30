@@ -54,6 +54,8 @@ func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Servic
 		// 当前只接收小型 JSON 请求，限制业务请求占用的内存和读等待。
 		server.WithMaxRequestBodySize(8*1024),
 		server.WithReadTimeout(5*time.Second),
+		// 标准传输的空闲默认值不会随 WithReadTimeout 改变，显式限制 Keep-Alive 等待。
+		server.WithIdleTimeout(5*time.Second),
 	)
 	apiServer := &Server{
 		Hertz:  hertzServer,
@@ -66,7 +68,7 @@ func New(cfg config.Config, logger *slog.Logger, db *gorm.DB, users *user.Servic
 	}
 
 	// 中间件记录每次请求；两个探针分别报告存活和就绪状态。
-	hertzServer.Use(apiServer.accessLog)
+	hertzServer.Use(ResponseDeadline, apiServer.accessLog)
 	hertzServer.GET("/healthz", health)
 	hertzServer.GET("/readyz", apiServer.readiness)
 	api := hertzServer.Group("/api/v1", apiServer.businessRequest)

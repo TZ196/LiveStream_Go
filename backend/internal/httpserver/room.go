@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"strconv"
@@ -104,8 +105,7 @@ func (s *Server) createRoom(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if s.realtime != nil {
-		if !s.realtime.BeginRoomChange() {
-			writeAPIError(c, 503, "LIKES_UNAVAILABLE", "点赞恢复期间暂不能改变直播场次", true)
+		if !s.beginRoomChange(ctx, c) {
 			return
 		}
 		defer s.realtime.UnlockAdmission()
@@ -207,8 +207,7 @@ func (s *Server) closeRoom(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if s.realtime != nil {
-		if !s.realtime.BeginRoomChange() {
-			writeAPIError(c, 503, "LIKES_UNAVAILABLE", "点赞恢复期间暂不能改变直播场次", true)
+		if !s.beginRoomChange(ctx, c) {
 			return
 		}
 	}
@@ -241,8 +240,7 @@ func (s *Server) reopenRoom(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if s.realtime != nil {
-		if !s.realtime.BeginRoomChange() {
-			writeAPIError(c, 503, "LIKES_UNAVAILABLE", "点赞恢复期间暂不能改变直播场次", true)
+		if !s.beginRoomChange(ctx, c) {
 			return
 		}
 		defer s.realtime.UnlockAdmission()
@@ -253,6 +251,20 @@ func (s *Server) reopenRoom(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	writeData(c, 200, publicRoom(value))
+}
+
+// beginRoomChange 区分调用方等待取消和业务暂停，保持既有错误外壳。
+func (s *Server) beginRoomChange(ctx context.Context, c *app.RequestContext) bool {
+	err := s.realtime.BeginRoomChange(ctx)
+	if err == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		s.roomError(ctx, c, fmt.Errorf("%w: %w", room.ErrUnavailable, err))
+	} else {
+		writeAPIError(c, 503, "LIKES_UNAVAILABLE", "点赞恢复期间暂不能改变直播场次", true)
+	}
+	return false
 }
 
 // roomError 将房间权限、状态、输入及依赖错误转换成统一 HTTP 响应。

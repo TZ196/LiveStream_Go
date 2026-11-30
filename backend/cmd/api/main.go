@@ -98,73 +98,107 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		if redisAddr == "" {
 			return errors.Join(errors.New("启用 WebSocket 须设置 LIVESTREAM_REDIS_ADDR"), database.Close(db))
 		}
-		wsRedis = redis.NewClient(&redis.Options{Addr: redisAddr, ContextTimeoutEnabled: true, MaxRetries: -1,
-			DialTimeout: 600 * time.Millisecond, ReadTimeout: 600 * time.Millisecond, WriteTimeout: 600 * time.Millisecond})
-		manager.ConfigureOwnership(wsRedis, limit)
+		wsRedis = database.NewOwnershipRedisClient(redisAddr)
+		manager.ConfigureOwnership(wsRedis, limit, cfg.WSJoinTimeout)
 		apiServer.EnableRealtime(manager, os.Getenv("LIVESTREAM_WS_ORIGIN"))
 	}
-	capabilities, stopCapabilities := context.WithCancel(runCtx)
-	var realtimeJobs sync.WaitGroup
-	// 按父上下文维护实时能力状态，退出后由主入口统一等待回收。
-	realtimeJobs.Go(func() { manager.RunCapabilities(capabilities) })
-	if wsRedis != nil {
-		// 维护本机人数、归属续租和替换通知，退出后由主入口统一等待回收。
-		realtimeJobs.Go(func() { manager.RunPresence(capabilities) })
-	}
-	// 进程退出时取消实时后台任务并等待收尾，随后释放归属 Redis 客户端。
-	defer func() {
-		stopCapabilities()
-		realtimeJobs.Wait()
+	stopLikes, err := startLikes(runCtx, db, manager, logger)
+	if err != nil {
 		manager.Close()
 		if wsRedis != nil {
 			_ = wsRedis.Close()
 		}
-	}()
-	stopLikes, err := startLikes(runCtx, db, manager, logger)
-	if err != nil {
 		return errors.Join(err, database.Close(db))
 	}
-
 	stopDanmaku := startDanmaku(runCtx, db, roomService, userRepository, manager, apiServer, logger)
-
-	// Hertz 会调用这个函数等待运行错误或停止信号。
-	// Spin 不直接返回错误，因此需要保存监听失败的原因。
-	var serveErr error
-	// Hertz 执行退出协调时调用，等待系统退出信号或监听错误后标记服务停止。
-	waitForShutdown := func(serverErrors chan error) error {
-		select {
-		case err := <-serverErrors:
-			serveErr = err
-		case <-runCtx.Done():
-			logger.Info("shutdown_requested")
-		}
-
-		// 先标记为停止中，再让 Hertz 执行关闭流程。
-		apiServer.MarkStopping()
-		return serveErr
+	capabilities, stopCapabilities := context.WithCancel(runCtx)
+	var realtimeJobs sync.WaitGroup
+	realtimeJobs.Go(func() { manager.RunCapabilities(capabilities) })
+	if wsRedis != nil {
+		realtimeJobs.Go(func() { manager.RunPresence(capabilities) })
 	}
-	apiServer.Hertz.SetCustomSignalWaiter(waitForShutdown)
+	realtimeDone := make(chan struct{})
+	go func() { realtimeJobs.Wait(); close(realtimeDone) }()
 
-	// MySQL 连接和迁移版本检查成功后，才允许进入就绪状态。
 	apiServer.MarkReady()
-	logger.Info("api_starting",
-		"addr", cfg.HTTPAddr,
-		"log_level", cfg.LogLevel.String(),
-		"shutdown_timeout", cfg.ShutdownTimeout.String(),
-	)
-	apiServer.Hertz.Spin()
-	stopLikes()
-	stopDanmaku()
-	manager.Close()
+	logger.Info("api_starting", "addr", cfg.HTTPAddr, "log_level", cfg.LogLevel.String(), "shutdown_timeout", cfg.ShutdownTimeout.String())
+	serverErrors := make(chan error, 1)
+	go func() { serverErrors <- apiServer.Hertz.Run() }()
+	var serveErr error
+	serverReturned := false
+	select {
+	case serveErr = <-serverErrors:
+		serverReturned = true
+	case <-runCtx.Done():
+		logger.Info("shutdown_requested")
+	}
+	// 从收到信号或运行错误时起只创建一次总预算，不能等 Hertz 先耗完再重新计时。
+	shutdown, cancelShutdown := context.WithTimeout(context.WithoutCancel(runCtx), cfg.ShutdownTimeout)
+	defer cancelShutdown()
+	stop()
+	apiServer.MarkStopping()
+	manager.StopAdmission()
+	stopCapabilities()
+	httpDone := make(chan struct{})
+	var httpErr error
+	if serverReturned {
+		close(httpDone)
+	} else {
+		// 停止监听与 WebSocket 收尾协同推进；共享依赖仍留到全部使用者结束后再关闭。
+		go func() { defer close(httpDone); httpErr = apiServer.Hertz.Shutdown(shutdown) }()
+	}
+	var cleanupErr error
+	completed := []string{}
+	if err := manager.CloseContext(shutdown); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		completed = append(completed, "websockets")
+	}
+	if err := waitShutdown(shutdown, "realtime_background", realtimeDone); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		completed = append(completed, "realtime_background")
+	}
+	if err := waitShutdown(shutdown, "http", httpDone); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else if httpErr != nil {
+		cleanupErr = errors.Join(cleanupErr, httpErr)
+		cancelShutdown()
+	} else {
+		completed = append(completed, "http")
+	}
+	if err := stopLikes(shutdown); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		completed = append(completed, "likes")
+	}
+	if err := stopDanmaku(shutdown); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
+	} else {
+		completed = append(completed, "danmaku")
+	}
+	if cleanupErr != nil {
+		logger.Error("shutdown_incomplete", "completed", completed, "error", cleanupErr, "shared_dependencies_retained", true)
+		// 仍有使用者时保留共享池，由异常进程退出回收，不能误报正常关闭或提前释放。
+		return errors.Join(serveErr, cleanupErr)
+	}
+	if wsRedis != nil {
+		cleanupErr = errors.Join(cleanupErr, wsRedis.Close())
+	}
+	cleanupErr = errors.Join(cleanupErr, database.Close(db))
+	if cleanupErr != nil {
+		return errors.Join(serveErr, cleanupErr)
+	}
+	logger.Info("api_stopped", "completed", completed)
+	return serveErr
+}
 
-	// HTTP 关闭流程返回后再关闭连接池；关闭错误也交给入口处理。
-	closeErr := database.Close(db)
-	if closeErr != nil {
-		return errors.Join(serveErr, fmt.Errorf("关闭 MySQL 连接池失败: %w", closeErr))
+// waitShutdown 只观察组件的真实完成信号，不为每一步创建新的完整关闭预算。
+func waitShutdown(ctx context.Context, component string, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%s: %w", component, ctx.Err())
 	}
-	if serveErr != nil {
-		return serveErr
-	}
-	logger.Info("api_stopped")
-	return nil
 }

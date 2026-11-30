@@ -40,6 +40,8 @@ type BoardResponse struct {
 // 每次替换整个前 100 名切片，调用方拿到的快照可在锁外读取。
 type publicBoard struct {
 	mu       sync.Mutex
+	refresh  roomMutex
+	epoch    string
 	revision string
 	rows     []BoardRow
 }
@@ -59,33 +61,57 @@ func (manager *Manager) readBoard(ctx context.Context, view *audience, roomID, s
 	if view != nil {
 		cache = &view.board
 	}
+	cache.mu.Lock()
+	if cache.refresh == nil {
+		cache.refresh = make(roomMutex, 1)
+	}
+	refresh := cache.refresh
+	cache.mu.Unlock()
 	if userID == "" {
 		// 广播读取可以留到下个周期，不在其他请求持有的缓存锁后排队。
-		if !cache.mu.TryLock() {
+		if !refresh.TryLock() {
 			return BoardResponse{}, errBoardBusy
 		}
 	} else {
-		cache.mu.Lock()
+		if err := refresh.LockContext(ctx); err != nil {
+			return BoardResponse{}, err
+		}
 	}
-	defer cache.mu.Unlock()
+	defer refresh.Unlock()
 	current := manager.current.Load()
-	snap, err := current.projection.ReadBoard(ctx, roomID, sessionID, userID, cache.revision)
+	cache.mu.Lock()
+	known, rows := cache.revision, append([]BoardRow{}, cache.rows...)
+	if cache.epoch != current.epoch {
+		known, rows = "", []BoardRow{}
+	}
+	cache.mu.Unlock()
+	// 数据锁外执行网络请求；每场刷新令牌只限制同场查询，不阻塞其他房间。
+	snap, err := current.projection.ReadBoard(ctx, roomID, sessionID, userID, known)
 	if err != nil {
 		return BoardResponse{}, err
 	}
-	if snap.Revision != cache.revision {
-		rows, err := manager.resolveRows(ctx, snap.Top, cache.rows)
+	if snap.Revision != known {
+		rows, err = manager.resolveRows(ctx, snap.Top, rows)
 		if err != nil {
 			return BoardResponse{}, err
 		}
-		cache.revision, cache.rows = snap.Revision, rows
 	}
+	if err := ctx.Err(); err != nil {
+		return BoardResponse{}, err
+	}
+	cache.mu.Lock()
+	if manager.current.Load() != current {
+		cache.mu.Unlock()
+		return BoardResponse{}, errBoardBusy
+	}
+	cache.epoch, cache.revision, cache.rows = current.epoch, snap.Revision, rows
+	cache.mu.Unlock()
 	answer := BoardResponse{
 		RoomID: roomID, SessionID: sessionID, Epoch: current.epoch,
 		Revision: snap.Revision, LikesRevision: snap.LikesRevision,
-		Top: cache.rows, Me: BoardMe{Count: snap.Personal},
+		Top: rows, Me: BoardMe{Count: snap.Personal},
 	}
-	for _, row := range cache.rows {
+	for _, row := range rows {
 		if row.UserID == userID {
 			answer.Me.Rank = row.Rank
 			break
@@ -129,20 +155,22 @@ func (manager *Manager) resolveRows(ctx context.Context, ranked []likes.RankedUs
 
 // Leaderboard 供通过登录和场次校验的 HTTP 请求读取，个人数据只属于当前请求。
 func (manager *Manager) Leaderboard(ctx context.Context, roomID, sessionID, userID uint64) (BoardResponse, error) {
-	manager.admission.RLock()
-	defer manager.admission.RUnlock()
+	if err := manager.beginRoomRead(ctx); err != nil {
+		return BoardResponse{}, err
+	}
+	defer manager.endRoomRead()
 	if !manager.available.Load() {
 		return BoardResponse{}, errors.New("实时点赞暂不可用")
 	}
 	if err := manager.current.Load().initializer.EnsureSession(ctx, roomID, sessionID); err != nil {
-		manager.SetAvailable(false)
+		manager.projectionReadFailed(ctx, err)
 		return BoardResponse{}, err
 	}
 	view := manager.lookup(sessionID)
 	answer, err := manager.readBoard(ctx, view, strconv.FormatUint(roomID, 10), strconv.FormatUint(sessionID, 10), strconv.FormatUint(userID, 10))
 	if err != nil || view == nil {
 		if err != nil {
-			manager.SetAvailable(false)
+			manager.projectionReadFailed(ctx, err)
 		}
 		return answer, err
 	}
@@ -151,12 +179,22 @@ func (manager *Manager) Leaderboard(ctx context.Context, roomID, sessionID, user
 		return BoardResponse{}, err
 	}
 	// 首个 HTTP 快照可作为差量起点。readBoard 已释放缓存锁，房间锁只保护分发进度。
-	view.mu.Lock()
+	if err := view.mu.LockContext(ctx); err != nil {
+		return BoardResponse{}, err
+	}
 	if !view.closed.Load() && view.lastTop == nil && view.wantedBoard == 0 {
 		view.sentBoard, view.lastTop = version, answer.Top
 	}
 	view.mu.Unlock()
 	return answer, nil
+}
+
+// projectionReadFailed 只把依赖或投影错误升级为恢复保护，用户取消和本地竞争不影响全局能力。
+func (manager *Manager) projectionReadFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBoardBusy) {
+		return
+	}
+	manager.SetAvailable(false)
 }
 
 // delta 仅发变化的名次；超过单帧预算时客户端按版本获取一次 HTTP 快照。
