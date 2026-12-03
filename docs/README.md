@@ -59,6 +59,7 @@
 - [后端超时边界、退出验证与面试回答](verification/reports/backend-timeouts.md)
 - [Worker 批量持久化交付与检查边界](verification/reports/worker-batch-persistence.md)
 - [后端结构调整与四种互动开关的行为对照](verification/reports/backend-structure.md)
+- [单 API 与批量 Worker 的直播互动分档实测](verification/reports/monolith-interaction-ladder.md)
 
 ## 维护约定
 
