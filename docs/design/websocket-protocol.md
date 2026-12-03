@@ -2,7 +2,7 @@
 
 基线 V1.1，协议 version=1。共享连接支持单账号归属、在线人数、点赞与弹幕独立能力及历史补查。请求幂等算法见 [可靠性设计](reliability.md)，票据签发见 [HTTP 接口](api-spec.md#票据接口)。
 
-阅读路径：先看 [HTTP 票据路由](../../backend/internal/httpserver/realtime.go)和[一次性票据](../../backend/internal/realtime/ticket.go)，再看 [manager.go](../../backend/internal/realtime/manager.go) 的握手与读循环、[delivery.go](../../backend/internal/realtime/delivery.go) 的单连接写循环。消息分别进入 [点赞接入](../../backend/internal/realtime/likes.go)或[弹幕接入](../../backend/internal/realtime/danmaku.go)；浏览器连接、点赞和弹幕状态集中在 [realtime.ts](../../frontend/src/realtime.ts)、[likes.ts](../../frontend/src/likes.ts) 与 [danmaku.ts](../../frontend/src/danmaku.ts)。
+浏览器先换取一次性票据，经握手绑定到场次。首帧写出后，连接读循环把消息交给点赞或弹幕接入，写循环负责发送。客户端维护连接及两类互动的状态。[HTTP 票据路由](../../backend/internal/httpserver/realtime.go) · [票据](../../backend/internal/realtime/ticket.go) · [握手](../../backend/internal/realtime/handshake.go) · [连接与读循环](../../backend/internal/realtime/connection.go) · [写循环](../../backend/internal/realtime/delivery.go) · [点赞](../../backend/internal/realtime/likes.go) · [弹幕](../../backend/internal/realtime/danmaku.go) · [客户端连接](../../frontend/src/realtime.ts) · [客户端点赞](../../frontend/src/likes.ts) · [客户端弹幕](../../frontend/src/danmaku.ts)
 
 ## 握手及连接生命周期
 

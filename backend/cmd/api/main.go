@@ -87,7 +87,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	roomRepository := room.NewRepository(db)
 	roomService := room.NewService(roomRepository)
 	apiServer := httpserver.New(cfg, logger, db, userService, roomService, tokens)
-	manager := realtime.NewManager(roomService, nil, nil, nil, userRepository, "")
+	manager := realtime.NewManager(roomService, userRepository)
 	var wsRedis *redis.Client
 	if os.Getenv("LIVESTREAM_ENABLE_LIKES") == "true" || os.Getenv("LIVESTREAM_ENABLE_DANMAKU") == "true" {
 		limit, err := config.LoadWSConnectionLimit()
@@ -102,7 +102,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		manager.ConfigureOwnership(wsRedis, limit, cfg.WSJoinTimeout)
 		apiServer.EnableRealtime(manager, os.Getenv("LIVESTREAM_WS_ORIGIN"))
 	}
-	stopLikes, err := startLikes(runCtx, db, manager, logger)
+	stopLikes, err := startLikes(runCtx, db, roomService, manager, logger)
 	if err != nil {
 		manager.Close()
 		if wsRedis != nil {
