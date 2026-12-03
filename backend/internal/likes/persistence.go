@@ -1,19 +1,16 @@
 package likes
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-	"sort"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // PersistenceRepository 保存点赞事件和分区检查点。
@@ -28,105 +25,6 @@ func NewPersistenceRepository(db *gorm.DB) *PersistenceRepository {
 type likeIdentity struct {
 	EventID, RequestID, RequestHash, EventType string
 	UserID, RoomID, SessionID                  string
-}
-
-// PersistLikeBatch 在一个事务里核对重复、写新增明细，并推进本批涉及的所有分区。
-func (repository *PersistenceRepository) PersistLikeBatch(ctx context.Context, records []ConsumedLike) error {
-	if len(records) == 0 {
-		return nil
-	}
-	topicID := records[0].TopicID
-	positions := make(map[int32]int64)
-	eventIDs := make([]string, 0, len(records))
-	requests := make([][]any, 0, len(records))
-	for _, record := range records {
-		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
-			return fmt.Errorf("%w: 点赞批次消费位置或 Topic 身份无效", ErrRecoveryBlocked)
-		}
-		eventIDs = append(eventIDs, record.Event.EventID)
-		requests = append(requests, []any{record.Event.UserID, record.Event.RequestID})
-		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
-	}
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var saved []likeIdentity
-		err := tx.Table("consumer_inbox").Select("event_id,request_id,request_hash,event_type,user_id,room_id,session_id").
-			Where("event_id IN ? OR (user_id,request_id) IN ?", eventIDs, requests).Find(&saved).Error
-		if err != nil {
-			return err
-		}
-		byEvent := make(map[string]likeIdentity, len(saved))
-		byRequest := make(map[[2]string]likeIdentity, len(saved))
-		for _, row := range saved {
-			byEvent[row.EventID] = row
-			byRequest[[2]string{row.UserID, row.RequestID}] = row
-		}
-		fresh := make([]ConsumedLike, 0, len(records))
-		for _, record := range records {
-			e := record.Event
-			id := likeIdentity{EventID: e.EventID, RequestID: e.RequestID, RequestHash: e.RequestHash, EventType: e.EventType,
-				UserID: e.UserID, RoomID: e.RoomID, SessionID: e.SessionID}
-			key := [2]string{e.UserID, e.RequestID}
-			oldEvent, hasEvent := byEvent[e.EventID]
-			oldRequest, hasRequest := byRequest[key]
-			if hasEvent || hasRequest {
-				if oldEvent != id || oldRequest != id {
-					return fmt.Errorf("%w: 点赞身份冲突，分区 %d 位移 %d", ErrRecoveryBlocked, record.Partition, record.NextOffset-1)
-				}
-				continue
-			}
-			byEvent[e.EventID], byRequest[key] = id, id
-			fresh = append(fresh, record)
-		}
-		if len(fresh) > 0 {
-			if err := insertLikes(tx, fresh); err != nil {
-				return err
-			}
-		}
-		return advanceLikeCheckpoints(tx, topicID, positions)
-	})
-}
-
-// insertLikes 对新增事件各执行一次多行 INSERT。并发唯一键竞争会回滚整个事务，重试时重新核对。
-func insertLikes(tx *gorm.DB, records []ConsumedLike) error {
-	inboxSlots := make([]string, 0, len(records))
-	eventSlots := make([]string, 0, len(records))
-	inboxValues := make([]any, 0, len(records)*9)
-	eventValues := make([]any, 0, len(records)*7)
-	for _, record := range records {
-		event := record.Event
-		at := time.UnixMilli(event.Timestamp).UTC()
-		inboxSlots = append(inboxSlots, "(?,?,?,?,?,?,?,?,?)")
-		inboxValues = append(inboxValues, event.EventID, event.RequestID, event.RequestHash, event.EventType, event.UserID, event.RoomID, event.SessionID, at, string(record.RawJSON))
-		eventSlots = append(eventSlots, "(?,?,?,?,?,?,?)")
-		eventValues = append(eventValues, event.EventID, event.RoomID, event.SessionID, event.UserID, event.EventType, at, event.ClickCount())
-	}
-	inboxSQL := "INSERT INTO consumer_inbox (event_id,request_id,request_hash,event_type,user_id,room_id,session_id,event_time,event_json) VALUES " + strings.Join(inboxSlots, ",")
-	if err := tx.Exec(inboxSQL, inboxValues...).Error; err != nil {
-		return fmt.Errorf("批量写点赞去重记录: %w", err)
-	}
-	eventSQL := "INSERT INTO interaction_events (event_id,room_id,session_id,user_id,event_type,created_at,click_count) VALUES " + strings.Join(eventSlots, ",")
-	if err := tx.Exec(eventSQL, eventValues...).Error; err != nil {
-		return fmt.Errorf("批量写点赞明细: %w", err)
-	}
-	return nil
-}
-
-// advanceLikeCheckpoints 在业务事务内一次推进各分区位置；固定分区顺序减少锁顺序冲突。
-func advanceLikeCheckpoints(tx *gorm.DB, topicID string, positions map[int32]int64) error {
-	partitions := make([]int32, 0, len(positions))
-	for partition := range positions {
-		partitions = append(partitions, partition)
-	}
-	sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
-	slots := make([]string, 0, len(partitions))
-	values := make([]any, 0, len(partitions)*4)
-	for _, partition := range partitions {
-		slots = append(slots, "(?,?,?,?)")
-		values = append(values, "live-persistence", topicID, partition, positions[partition])
-	}
-	query := "INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES " + strings.Join(slots, ",") +
-		" ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))"
-	return tx.Exec(query, values...).Error
 }
 
 // ValidatePersistenceStartup 核对数据库检查点与 Kafka 位移，防止以错误 Topic 继续消费。
@@ -258,38 +156,58 @@ func (repository *PersistenceRepository) validateRecoveryHistory(ctx context.Con
 
 // recoveryEvent 汇合已保存的冻结事件、业务明细与点击数，供重建逐项验证。
 type recoveryEvent struct {
-	EventID     string
-	RequestID   string
-	RequestHash string
-	UserID      uint64
-	RoomID      uint64
-	SessionID   uint64
-	EventTime   time.Time
-	EventJSON   string
-	ClickCount  int64
+	EventID       string
+	RequestID     string
+	RequestHash   string
+	UserID        uint64
+	RoomID        uint64
+	SessionID     uint64
+	EventTime     time.Time
+	EventJSON     string
+	ClickCount    int64
+	DetailMatches bool
 }
 
-// recoveryEvents 每页最多读取 256 条；恢复时再次验证冻结内容和批次数量。
+// savedLikes 同时读取冻结的请求和对应明细。缺明细的 Inbox 也要返回，交给核对逻辑阻断。
+func savedLikes(tx *gorm.DB) *gorm.DB {
+	return tx.Table("consumer_inbox AS i").
+		Joins("LEFT JOIN interaction_events AS e ON e.event_id=i.event_id").
+		Select(`i.event_id,i.request_id,i.request_hash,i.user_id,i.room_id,i.session_id,i.event_time,i.event_json,
+           COALESCE(e.click_count,0) AS click_count,
+           COALESCE(i.event_type='LIKE_CLICKED' AND e.event_type=i.event_type AND e.room_id=i.room_id
+               AND e.session_id=i.session_id AND e.user_id=i.user_id,0) AS detail_matches`)
+}
+
+// identity 只有冻结事件、去重表和实际计入的点击数一致，才可作为裁定另一条记录的依据。
+func (row recoveryEvent) identity() (likeIdentity, error) {
+	if !row.DetailMatches || len(row.EventJSON) > 64*1024 {
+		return likeIdentity{}, fmt.Errorf("%w: 已保存的点赞缺少可信明细", ErrRecoveryBlocked)
+	}
+	user, room, session := strconv.FormatUint(row.UserID, 10), strconv.FormatUint(row.RoomID, 10), strconv.FormatUint(row.SessionID, 10)
+	raw := &kgo.Record{Topic: "live.events", Key: []byte(room + ":" + row.EventID), Value: []byte(row.EventJSON)}
+	decoded, err := DecodeLikeRecord(raw, "history-validation")
+	event := decoded.Event
+	if err != nil || event.EventID != row.EventID || event.RequestID != row.RequestID || event.RequestHash != row.RequestHash ||
+		event.UserID != user || event.RoomID != room || event.SessionID != session || !time.UnixMilli(event.Timestamp).Equal(row.EventTime) || event.ClickCount() != row.ClickCount {
+		return likeIdentity{}, fmt.Errorf("%w: 已保存的事件身份、指纹或点击数不一致", ErrRecoveryBlocked)
+	}
+	return identityOf(event), nil
+}
+
+func identityOf(event LikeEvent) likeIdentity {
+	return likeIdentity{EventID: event.EventID, RequestID: event.RequestID, RequestHash: event.RequestHash, EventType: event.EventType,
+		UserID: event.UserID, RoomID: event.RoomID, SessionID: event.SessionID}
+}
+
+// recoveryEvents 每页最多读取 256 条，与 Worker 冲突裁定使用相同的完整性检查。
 func (repository *PersistenceRepository) recoveryEvents(ctx context.Context, after string) ([]recoveryEvent, error) {
 	var rows []recoveryEvent
-	err := repository.db.WithContext(ctx).Table("consumer_inbox AS i").
-		Joins("JOIN interaction_events AS e ON e.event_id = i.event_id").
-		Select("i.event_id,i.request_id,i.request_hash,i.user_id,i.room_id,i.session_id,i.event_time,i.event_json,e.click_count").
-		Where("i.event_id > ?", after).Order("i.event_id").Limit(256).Scan(&rows).Error
-	if err != nil {
+	if err := savedLikes(repository.db.WithContext(ctx)).Where("i.event_id>?", after).Order("i.event_id").Limit(256).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
-		var event LikeEvent
-		if len(row.EventJSON) > 64*1024 || json.NewDecoder(bytes.NewBufferString(row.EventJSON)).Decode(&event) != nil {
-			return nil, fmt.Errorf("%w: 已保存的事件格式无效", ErrRecoveryBlocked)
-		}
-		raw := &kgo.Record{Topic: "live.events", Key: []byte(event.RoomID + ":" + event.EventID), Value: []byte(row.EventJSON)}
-		decoded, err := DecodeLikeRecord(raw, "recovery-validation")
-		if err != nil || event.EventID != row.EventID || event.RequestID != row.RequestID || event.RequestHash != row.RequestHash ||
-			event.UserID != strconv.FormatUint(row.UserID, 10) || event.RoomID != strconv.FormatUint(row.RoomID, 10) ||
-			event.SessionID != strconv.FormatUint(row.SessionID, 10) || !time.UnixMilli(event.Timestamp).Equal(row.EventTime) || decoded.Event.ClickCount() != row.ClickCount {
-			return nil, fmt.Errorf("%w: 已保存的事件身份、指纹或点击数不一致", ErrRecoveryBlocked)
+		if _, err := row.identity(); err != nil {
+			return nil, err
 		}
 	}
 	return rows, nil

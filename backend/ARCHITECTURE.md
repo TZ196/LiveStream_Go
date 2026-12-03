@@ -27,17 +27,17 @@
 ## 点赞：一条请求，两个独立消费组
 
 ```text
-浏览器批量点击 → WS LIKE → Kafka live.events
+浏览器批量点击 → WS LIKE → 登记原始数量 → Kafka live.events
                          ├─ live-realtime → Redis 投影 → 本机连接推送
                          └─ live-persistence → MySQL 事务
 ```
 
-1. [frontend/src/likes.ts](../frontend/src/likes.ts) 聚合 500 毫秒内点击，保留待确认批次；[realtime/likes.go](internal/realtime/likes.go) 校验消息并交给 Producer。
+1. [frontend/src/likes.ts](../frontend/src/likes.ts) 聚合 500 毫秒内点击，保留待确认批次；[realtime/likes.go](internal/realtime/likes.go) 校验消息，通过场次准入后调用[点赞登记](internal/likes/requests.go)。
 2. [likes/event.go](internal/likes/event.go) 构造稳定事件身份；[likes/kafka_producer.go](internal/likes/kafka_producer.go) 等待 Broker 确认后返回。ACK 只代表 Kafka 接受，不代表广播送达或 MySQL 已落库。
 3. [cmd/api/likes.go](cmd/api/likes.go) 的 `processLike` 调用 [likes/projection.go](internal/likes/projection.go) 与 [project_like.lua](internal/likes/lua/project_like.lua)，原子去重并更新 Redis 投影。随后 [realtime/likes_updates.go](internal/realtime/likes_updates.go) 和 [realtime/likes_leaderboard.go](internal/realtime/likes_leaderboard.go) 合并并推送状态。
-4. Worker 使用 [likes/persistence.go](internal/likes/persistence.go) 在同一事务中写 `consumer_inbox`、点赞事件和检查点；成功后才提交本消费组的 Kafka 位移。两组各自接收事件，组内成员是分工，不是多 API 实例广播。
+4. Worker 使用[点赞批量仓储](internal/likes/persistence_batch.go)在同一事务中写 `consumer_inbox`、有效点赞、已核实的异常与检查点；成功后才提交本消费组的 Kafka 位移。两组各自接收事件，组内成员是分工，不是多 API 实例广播。
 
-需要理解重复消息、结果未知或 Redis 重建时，再读 [可靠性设计](../docs/design/reliability.md)。
+例如同一编号先登记 3 赞，重发 3 赞只计一次，改发 4 赞会被入口拒绝。要新加 1 赞，用新的请求编号。遇到旧版 Kafka 记录时，实时组先核对 MySQL 原版或该位置的持久化隔离记录。[实时核对](internal/likes/quarantine.go) · [可靠性设计](../docs/design/reliability.md)
 
 ## 弹幕：审核后发布，三条独立消费路径
 

@@ -1,6 +1,6 @@
 # LiveStream 数据模型与存储设计
 
-基线 V1.1。定义表、唯一约束、索引、Redis 键及数据生命周期。已实现 users、live_rooms、live_sessions、点赞事件、去重、检查点和投影初始化标记；点赞恢复采用简单有效代次记录，弹幕明细与历史已接入；V8 failed_events 用于弹幕两个组的持久隔离，点赞尚未接入；实际执行结果见[项目状态](../status.md)。
+基线 V1.1。定义表、唯一约束、索引、Redis 键及数据生命周期。已实现 users、live_rooms、live_sessions、点赞事件、去重、检查点和投影初始化标记；点赞恢复采用简单有效代次记录，弹幕明细与历史已接入；V8 failed_events 保存两个弹幕组与点赞持久化组的异常；实际执行结果见[项目状态](../status.md)。
 
 学习顺序：先读本页业务表，理解房间与场次，再看“消费与恢复表”中为什么点赞要有 inbox、检查点。对应实现分别从 [房间 Repository](../../backend/internal/room/repository.go)、[点赞事务](../../backend/internal/likes/persistence.go)、[弹幕事务](../../backend/internal/danmaku/persistence.go)开始；迁移文件固定保留历史版本。
 
@@ -48,7 +48,7 @@ V1 不建立 room_members 或 room_stats。在线连接完全由 RoomHub 管理�
 | failed_events | consumer_group、topic_id、partition_id、record_offset、raw_key/raw_payload MEDIUMBLOB、key_hash/payload_hash、key_bytes/payload_bytes、truncated、error_code、error_message VARCHAR(512)、attempts、status、resolution_details、first_failed_at、resolved_at 可空 | PRIMARY(consumer_group,topic_id,partition_id,record_offset)；status 为 OPEN/RESOLVED；原 Key 和正文各最多保存 64 KiB；(consumer_group,status,first_failed_at) 用于处置 |
 | projection_state | id=1、epoch UUID、topic_id UUID | 单行主键与 CHECK(id=1)；保存成功启用的投影代次，不存恢复任务、屏障或执行阶段 |
 
-点赞消费所需 inbox、检查点和 interaction_events 随 P4 建立；弹幕 V7 直接以 danmaku_messages 同时保存业务和持久化去重，不复制 inbox。五个组中只有两个 Worker 持久化组写 worker_checkpoints，按组、Topic UUID、分区独立记录。consumer_inbox、worker_checkpoints 随版本 4 建立，projection_state 随版本 6 建立，failed_events 随版本 8 建立。弹幕实时组和持久化组分别保存隔离记录；只有持久化组在隔离事务中更新自己的检查点。consumer_inbox 的 event_json 不包含密码、令牌或票据。
+点赞消费所需 inbox、检查点和 interaction_events 随 P4 建立；弹幕 V7 直接以 danmaku_messages 同时保存业务和持久化去重，不复制 inbox。五个组中只有两个 Worker 持久化组写 worker_checkpoints，按组、Topic UUID、分区独立记录。consumer_inbox、worker_checkpoints 随版本 4 建立，projection_state 随版本 6 建立，failed_events 随版本 8 建立。弹幕两个业务组分别保存隔离记录。点赞实时组读取 live-persistence 的隔离裁定。两个持久化组都在批量事务中更新自己的检查点。consumer_inbox 的 event_json 不包含密码、令牌或票据。
 
 异常原值在正常 Kafka 64 KiB 上限内完整保留；超长非法输入分别保存前 64 KiB、原字节长度及完整 SHA-256，并标记 truncated，不声称能从截断值完整重放。错误摘要最多 512 个字符。重复隔离保留原文、首次时间及人工处置结果；同一来源位置出现不同原值则回滚并报告恢复保护。运行日志只记录来源和类别，不输出原始消息。当前不增加自动修复任务、重放服务或管理界面。
 
@@ -62,7 +62,7 @@ V1 不建立 room_members 或 room_stats。在线连接完全由 RoomHub 管理�
 
 Worker 正常路径现在按批次执行：点赞以两条多行 INSERT 写入 Inbox 和业务明细，弹幕以 GORM 多行 INSERT 写入消息表；随后在同一事务内批量更新涉及分区的检查点。每条事件身份和明细独立保留，不把多个请求合成一条统计记录。检查点按固定分区顺序写入，并继续使用 GREATEST 禁止回退。
 
-Worker 按事件和请求两个唯一键批量读取已有身份，在内存核对历史重放和同批重复。新增点赞一起写入 Inbox 和明细。弹幕批量核对冻结事件、用户和场次外键，可靠隔离的记录与本批正常明细、分区检查点共用事务。任一写入失败都会回滚本次事务。故障分类和 Kafka 提交窗口见[可靠性设计](reliability.md#worker-事务与失败分类)。
+Worker 按事件和请求两个唯一键批量读取已有身份，在内存核对历史重放和同批重复。新增点赞一起写入 Inbox 和明细，已核实的格式与身份冲突写入同一事务的 failed_events。弹幕批量核对冻结事件、用户和场次外键，可靠隔离的记录与本批正常明细、分区检查点共用事务。任一写入失败都会回滚本次事务。故障分类和 Kafka 提交窗口见[可靠性设计](reliability.md#worker-事务与失败分类)。
 
 ## Redis 键
 
@@ -70,6 +70,8 @@ Worker 按事件和请求两个唯一键批量读取已有身份，在内存核�
 
 | 逻辑键 | 类型与内容 | 生命周期 |
 | --- | --- | --- |
+| like-requests:{topic_id}:identity | String，Topic UUID、Redis 运行编号与保护截止毫秒 | 跨投影代次保留 |
+| like-requests:{topic_id}:{event_id} | String，用户 ID 及首次登记的请求指纹 | 原请求时间加 25 小时到期，重试沿用到期时间 |
 | projection:{epoch}:identity | String，Topic UUID 与检查通过的 Redis run_id | 不过期；运行编号变化触发数据核验，成功后重新登记 |
 | projection:{epoch}:session:{session_id} | Hash，room_id、likes、revision、initialized 及榜单校验字段 board_users、board_revision、board_through | 不过期；已结束场次也保留；场次身份需从权威数据校验 |
 | projection:{epoch}:session:{session_id}:users | Hash，user_id 映射到本场个人累计点击数，含全部点赞者 | 不过期，空榜不占键 |

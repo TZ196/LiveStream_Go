@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/TZ196/LiveStream_Go/backend/internal/database"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
 )
@@ -129,14 +130,14 @@ func (repository *Repository) PersistBatch(ctx context.Context, topicID string, 
 	if len(raw) == 0 {
 		return batchOutcome{}, nil
 	}
-	if !validTopicID(topicID) || attempt < 1 || attempt > 3 {
+	if !database.ValidTopicID(topicID) || attempt < 1 || attempt > 3 {
 		return batchOutcome{}, ErrBlocked
 	}
 	positions := make(map[int32]int64)
 	var sources [][]any
 	items := make([]batchMessage, 0, len(raw))
 	for _, r := range raw {
-		if !validSource(r) || r.Offset < positions[r.Partition] {
+		if !database.ValidKafkaPosition(r) || r.Topic != Topic || r.Offset < positions[r.Partition] {
 			return batchOutcome{}, ErrBlocked
 		}
 		positions[r.Partition] = r.Offset + 1
@@ -171,7 +172,7 @@ func (repository *Repository) PersistBatch(ctx context.Context, topicID string, 
 		for _, item := range items {
 			r := item.raw
 			if prior, ok := previous[sourcePosition{r.Partition, r.Offset}]; ok {
-				if !prior.matchesRaw(r) {
+				if !prior.MatchesRaw(r) {
 					return fmt.Errorf("%w: 已隔离位置原文改变，分区 %d 位移 %d", ErrBlocked, r.Partition, r.Offset)
 				}
 				continue

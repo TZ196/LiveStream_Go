@@ -7,11 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"io"
 	"strconv"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // LikeEvent 保存一个不可拆分的点赞批次；版本 1 的历史事件固定为一次点击。
@@ -115,9 +116,11 @@ func (event LikeEvent) KafkaRecord() ([]byte, []byte, error) {
 	return []byte(event.RoomID + ":" + event.EventID), value, nil
 }
 
-// ConsumedLike 是通过记录校验的事件及消费位置。两个仓储共享这个输入，各自完成业务写入。
+// ConsumedLike 保留 Kafka 位置及原文。实时组对解码失败的输入核实隔离依据后才推进位移。
 // 原始 JSON 供 inbox 留档，生产时间只用于送达测量，位移提交由 Consumer 持有原记录执行。
 type ConsumedLike struct {
+	Source          *kgo.Record
+	DecodeError     error
 	Event           LikeEvent
 	TopicID         string
 	Partition       int32
@@ -168,7 +171,7 @@ func DecodeLikeRecord(record *kgo.Record, topicID string) (ConsumedLike, error) 
 		return ConsumedLike{}, errors.New("事件分区键不匹配")
 	}
 	return ConsumedLike{
-		Event: event, TopicID: topicID, Partition: record.Partition, NextOffset: record.Offset + 1,
+		Source: record, Event: event, TopicID: topicID, Partition: record.Partition, NextOffset: record.Offset + 1,
 		RawJSON: record.Value, ProducedAt: record.Timestamp, HasProducerTime: record.Attrs.TimestampType() == 0,
 	}, nil
 }

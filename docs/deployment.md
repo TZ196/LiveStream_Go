@@ -115,7 +115,7 @@ go build ./cmd/api ./cmd/migrate ./cmd/worker
 
 ## 后续部署阶段
 
-P4 点赞子链路使用 Redis 7.4.7 standalone、Apache Kafka 4.0.0（KRaft 单 Broker/Controller）及 MySQL Worker；P5 接入独立弹幕链路、审核与历史，V8 补弹幕异常持久隔离；点赞保留普通重启核验及异常重建，点赞异常隔离仍待后续。Worker 只依赖 Kafka 和 MySQL，Redis 故障时仍可持久化。Redis 使用 AOF everysec、noeviction 和持久卷，恢复规则见[可靠性设计](design/reliability.md)。
+P4 点赞子链路使用 Redis 7.4.7 standalone、Apache Kafka 4.0.0（KRaft 单 Broker/Controller）及 MySQL Worker；P5 接入独立弹幕链路、审核与历史，V8 补弹幕异常持久隔离；点赞 Worker 复用现有异常表。升级使用已有数据时，缺少依据的旧点赞编号进入保护状态，规则见[入口与发送](design/reliability.md#准入与发送)。Worker 只依赖 Kafka 和 MySQL，Redis 故障时仍可持久化。Redis 使用 AOF everysec、noeviction 和持久卷，恢复规则见[可靠性设计](design/reliability.md)。
 
 P7 的 Compose 包含 API、Worker、MySQL、Redis、Kafka 五个服务。前端完成类型检查与构建后由 API 同源托管，Worker 镜像不包含前端；backend/Dockerfile 以仓库根目录为构建上下文。页面回退不能覆盖未知 `/api`、`/ws` 错误。公网 TLS、域名与生产运维不属于本阶段。
 

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,8 +109,7 @@ func (consumer *Consumer) Run(ctx context.Context, process func(context.Context,
 			// 每组每条记录在入口校验一次，仓储和内存分发都使用同一份事件。
 			decoded, err := DecodeLikeRecord(record, consumer.topicID)
 			if err != nil {
-				processingErr = fmt.Errorf("%w: Kafka 事件无效: %v", ErrRecoveryBlocked, err)
-				return
+				decoded = ConsumedLike{Source: record, DecodeError: err, TopicID: consumer.topicID, Partition: record.Partition, NextOffset: record.Offset + 1}
 			}
 			if err := process(recordCtx, decoded); err != nil {
 				processingErr = err
@@ -264,20 +262,12 @@ func persistenceRecordBytes(record *kgo.Record) int {
 
 // flushPersistenceBatch 先校验整批，再写入并一次提交各分区位置。
 func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.Record, repository *PersistenceRepository) error {
-	records := make([]ConsumedLike, 0, len(raw))
-	for _, record := range raw {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		decoded, err := DecodeLikeRecord(record, consumer.topicID)
-		if err != nil {
-			return fmt.Errorf("%w: 点赞格式无效，分区 %d 位移 %d: %v", ErrRecoveryBlocked, record.Partition, record.Offset, err)
-		}
-		records = append(records, decoded)
-	}
 	for attempt := 1; attempt <= 3; attempt++ {
-		err := repository.PersistLikeBatch(ctx, records)
+		failed, err := repository.PersistLikeBatch(ctx, consumer.topicID, raw, attempt)
 		if err == nil {
+			for _, row := range failed {
+				slog.Warn("like_record_quarantined", "group", consumer.group, "topic_id", row.TopicID, "partition", row.PartitionID, "offset", row.RecordOffset, "error_code", row.ErrorCode)
+			}
 			// CommitRecords 按 Topic/分区取批内最高已完成位置，不使用整批最后一条代替全部分区。
 			if err := consumer.client.CommitRecords(ctx, raw...); err != nil {
 				return fmt.Errorf("批量提交点赞位移: %w", err)
@@ -488,7 +478,7 @@ func (consumer *Consumer) resetOffsetsOnce(ctx context.Context, offsets map[int3
 
 // verifyReplay 核对仍保留日志内已经投影的事件。即使位置相等，也不能忽略去重键单独丢失。
 // 此读取不加入消费组或提交位移；只有未提交的区间才受在线重放年龄限制。
-func (consumer *Consumer) verifyReplay(ctx context.Context, brokers []string, projection *ProjectionRepository, starts, committed, projected map[int32]int64) error {
+func (consumer *Consumer) verifyReplay(ctx context.Context, brokers []string, projection *ProjectionRepository, persistence *PersistenceRepository, starts, committed, projected map[int32]int64) error {
 	partitions := make(map[int32]kgo.Offset)
 	positions := make(map[int32]int64)
 	for partition, end := range projected {
@@ -525,32 +515,38 @@ func (consumer *Consumer) verifyReplay(ctx context.Context, brokers []string, pr
 			if raw.Offset != position {
 				return fmt.Errorf("%w: 分区 %d 的核验区间有缺口", ErrProjectionRecovery, raw.Partition)
 			}
-			record, err := DecodeLikeRecord(raw, consumer.topicID)
-			if err != nil {
-				return fmt.Errorf("%w: 核验日志事件无效: %v", ErrRecoveryBlocked, err)
+			record, decodeErr := DecodeLikeRecord(raw, consumer.topicID)
+			var proofErr error
+			if decodeErr != nil {
+				proofErr = fmt.Errorf("%w: 核验日志事件无效: %v", ErrRecoveryBlocked, decodeErr)
+			} else {
+				age := time.Since(time.UnixMilli(record.Event.Timestamp))
+				key := "ls:v1:projection:" + projection.epoch + ":processed:" + record.Event.EventID
+				fingerprint, err := projection.client.Get(ctx, key).Result()
+				switch {
+				case err != nil && !errors.Is(err, redis.Nil):
+					return err
+				case raw.Offset >= max(committed[raw.Partition], 0) && age >= 8*24*time.Hour:
+					proofErr = fmt.Errorf("%w: 重放超过在线去重窗口", ErrProjectionRecovery)
+				case errors.Is(err, redis.Nil) && age >= 9*24*time.Hour:
+					// 已提交的老事件可以自然过期。
+				case errors.Is(err, redis.Nil):
+					proofErr = fmt.Errorf("%w: 分区 %d 位移 %d 缺少去重标记", ErrProjectionRecovery, raw.Partition, position)
+				case fingerprint != likeFingerprint(record.Event):
+					proofErr = fmt.Errorf("%w: 核验区间指纹冲突", ErrRecoveryBlocked)
+				}
 			}
-			age := time.Since(time.UnixMilli(record.Event.Timestamp))
-			if raw.Offset >= max(committed[raw.Partition], 0) && age >= 8*24*time.Hour {
-				return fmt.Errorf("%w: 重放超过在线去重窗口", ErrProjectionRecovery)
+			if proofErr != nil {
+				isolated, err := persistence.confirmedQuarantine(ctx, projection, raw)
+				if err != nil {
+					return err
+				}
+				if !isolated {
+					return proofErr
+				}
 			}
-			key := "ls:v1:projection:" + projection.epoch + ":processed:" + record.Event.EventID
-			fingerprint, err := projection.client.Get(ctx, key).Result()
-			// 保护窗口之外的已提交历史不再允许客户端重新发布，标记可正常到期。
-			if age >= 9*24*time.Hour && errors.Is(err, redis.Nil) {
-				err = nil
-				fingerprint = record.Event.UserID + ":" + record.Event.RequestHash
-			}
-			if errors.Is(err, redis.Nil) {
-				return fmt.Errorf("%w: 分区 %d 位于 %s 的事件缺少去重依据", ErrProjectionRecovery, raw.Partition, strconv.FormatInt(position, 10))
-			}
-			if err != nil {
-				return err
-			}
-			if fingerprint != record.Event.UserID+":"+record.Event.RequestHash {
-				return fmt.Errorf("%w: 领先区间事件指纹冲突", ErrRecoveryBlocked)
-			}
-			positions[raw.Partition] = record.NextOffset
-			if record.NextOffset == projected[raw.Partition] {
+			positions[raw.Partition] = raw.Offset + 1
+			if raw.Offset+1 == projected[raw.Partition] {
 				delete(positions, raw.Partition)
 			}
 		}

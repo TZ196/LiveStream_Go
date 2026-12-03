@@ -224,6 +224,10 @@ func consumeWhileHealthy(ctx context.Context, consumer *likes.ConsumerGroup, ini
 
 // processLike 按记录完成投影初始化、原子计数和内存同步，返回成功后消费循环才提交位移。
 func processLike(ctx context.Context, record likes.ConsumedLike, initializer *likes.ProjectionInitializer, projection *likes.ProjectionRepository, manager *realtime.Manager) error {
+	count, err := initializer.ShouldProject(ctx, record)
+	if err != nil || !count {
+		return err
+	}
 	if err := initializer.Ensure(ctx, record.Event); err != nil {
 		return err
 	}

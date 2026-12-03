@@ -20,7 +20,7 @@ Hertz 通过 WithTransport 显式使用 Go 标准网络实现，使监听错误�
 
 live-realtime 在持有 RoomHub 的 API Server 内运行，负责实时事件去重、Redis 点赞投影和广播。live-persistence 在 Worker 内运行，负责 MySQL 事件持久化和消费检查点；P4 非法事件暂停，P6 增加可靠隔离。两组都读取完整事件流，每组默认 4 个可配置成员，各自分担 16 个分区。实时成员共用同一个 API 内的连接管理器，每个活跃场次仅保留一个最高版本的待推送快照。API 每 200 毫秒广播有变化的场次总数。另一个每秒运行的任务合并名次变化，并向点赞者在本场的所有连接推送个人累计数。公共榜单按在线场次缓存最多 100 个用户名，最后一个连接离开时释放缓存。
 
-票据和连接归属由 API 管理，RoomHub 统计本机在线人数。MySQL 用户及房间的 HTTP 写入由 API 完成。点赞以 Kafka Broker 确认为接受边界；仅实时消费者对 Redis 点赞投影去重和累加，Worker 独立消费并落 MySQL，Producer 不在发布前直接增加点赞数。点赞发布前不读写 Redis 请求记录；弹幕请求状态归其 Service 管理。两类事件的 `timestamp` 由客户端 UUIDv7 request_id 确定；弹幕 V2 另有冻结的服务端接收时间，供最近缓存使用。
+票据和连接归属由 API 管理，RoomHub 统计本机在线人数。MySQL 用户及房间的 HTTP 写入由 API 完成。点赞以 Kafka Broker 确认为接受边界；仅实时消费者对 Redis 点赞投影去重和累加，Worker 独立消费并落 MySQL，Producer 不在发布前直接增加点赞数。点赞入口在 Redis 固定同一请求的数量与场次，缺少 Redis 登记和已处理标记时按索引核对 MySQL 历史。弹幕请求状态归其 Service 管理。两类事件的 `timestamp` 由客户端 UUIDv7 request_id 确定；弹幕 V2 另有冻结的服务端接收时间，供最近缓存使用。
 
 ## 模块责任
 
@@ -73,7 +73,7 @@ P2 沿用相同分层，在入口新增 Room Repository → Room Service。HTTP 
 
 本轮按业务只增加一个 danmaku 包，原点赞及恢复归属保持。点赞代码集中在 likes，连接状态集中在 realtime，入口负责组装两者。代码阅读入口见 [Backend 结构](../../backend/ARCHITECTURE.md)，本轮基线与回归结果见 [精简重构验证](../verification/reports/backend-refactor.md)。P7 应用镜像仍待建立。
 
-点赞 Kafka 循环对每条记录调用 DecodeLikeRecord，得到已校验事件、Topic 身份、分区及下一条位置。API 的 processLike 依次完成场次初始化、Redis 原子投影和在线内存同步，Worker 回调完成持久化事务，两者成功后各自提交位移。场次字段和锁在 [audience.go](../../backend/internal/realtime/audience.go)，连接帧由 [manager.go](../../backend/internal/realtime/manager.go) 的 `readMessages` 读取；[cmd/api/likes.go](../../backend/cmd/api/likes.go) 的 `runRealtimeConsumer` 负责暂停和复查，`processLike` 负责单条事件。
+点赞 Kafka 循环对每条记录调用 DecodeLikeRecord，得到已校验事件、Topic 身份、分区及下一条位置。API 的 processLike 核对登记后完成场次初始化、Redis 原子投影和在线内存同步。旧消息依照 Worker 已提交的原版或隔离记录处理。Worker 批量事务同时写入正常明细、已确认异常和分区检查点，两组各自提交位移。场次字段和锁在 [audience.go](../../backend/internal/realtime/audience.go)，连接帧由 [manager.go](../../backend/internal/realtime/manager.go) 的 `readMessages` 读取；[cmd/api/likes.go](../../backend/cmd/api/likes.go) 的 `runRealtimeConsumer` 负责暂停和复查，`processLike` 负责单条事件。
 
 点赞保留原 Kafka 收发与恢复，弹幕在自己的包中维护独立收发与校验；Redis 和 MySQL 操作归仓储。本轮不额外建设 messaging 或审核微服务。外部依赖发生故障时沿用恢复设计中的处理、检查点和复查规则。
 

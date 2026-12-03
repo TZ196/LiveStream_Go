@@ -1,6 +1,44 @@
 # Worker 批量持久化交付记录
 
-## 2026-12-03 满 500 条的批量事务
+## 2026-12-03 点赞首次登记与批量隔离
+
+在同一用户、同一请求编号下，入口用第一次成功登记的场次和数量构造事件。已有登记的正常点赞可独立于 Worker 广播。旧 Kafka 消息遇到格式错误或同号改数时，由 Worker 在批量事务内保存可核对的原版和异常位置，实时组据此更新计数或仅推进分区位置。沿用 MySQL V9 及原有两个点赞消费组。[入口登记](../../../backend/internal/likes/requests.go) · [批量事务](../../../backend/internal/likes/persistence_batch.go) · [实时组核对](../../../backend/internal/likes/quarantine.go)
+
+在 WSL2 的独立空卷内，从 V1 迁移到 V9，运行 MySQL 8.4.13、Redis 7.4.7、Kafka 4.0.0 和带 Go 竞态检查的 API、Worker。两个 Topic 各 16 分区。入口用真实 WebSocket 客户端，历史冲突用固定分区直接写入 Kafka。以下是最终代码的实际结果。
+
+| 输入或故障 | 观测 |
+| --- | --- |
+| Worker 离线，依次提交 A=3、A=4、A=3、B=1 | A=3 收到 Broker ACK，重试得到同一个 event_id。A=4 收到 REQUEST_CONFLICT，该请求在 Kafka 的增量为 0。总数、个人数和榜单均为 4。此时 MySQL 为 0 行，启动 Worker 后变为 2 行、共 4 赞。只重启 API 仍拒绝 A=4 |
+| 32 个并发请求竞争同一个编号，一半报 3，一半报 4 | 一个数量成功固定，同值的 16 个请求全部通过，异值的 16 个全部返回冲突 |
+| 同一分区预存 500 条。前四条分别为 X=3、X=4、坏 JSON、重发 X=3，其余 496 条各加 1 | 新增 497 条有效明细、共 499 赞。X=4 和坏 JSON 分别记为 EVENT_CONFLICT 和 INVALID_EVENT，均记录尝试 3 次。重复的 X=3 沿用原版。加上之前的 4 赞，Redis 总数、个人数、榜单及 MySQL 都为 503，两组位移追平 |
+| 故意让 failed_events 的 INSERT 失败，再恢复 | 故障期间这批新增明细为 0，MySQL 检查点留在批次起点。解除触发器故障后 Worker 自动追平。另测普通历史冲突夹在两笔有效点赞之间，两侧都随批落库，弹幕组继续工作 |
+| 保留隔离行后正常重启、再删除测试场次的 Redis 投影 | 正常重启沿用原代次，投影丢失后重建新代次仍为 503。继续加 1，实时与 MySQL 都为 504 |
+| 丢失登记身份及指定编号的 Redis 依据 | MySQL 里的原版仍能拒绝 A=4。无法核实的旧编号直到同连接 PONG 均未收到 ACK 或拒绝，Kafka 增量为 0。缺失的计数标记经重建恢复，A=3 重发仍沿用原事件 |
+| 原始事件为 3，故障注入将 MySQL 对应明细改为 2 | 仓储返回恢复阻断，事务回滚。证据矛盾时没有把后来的 4 认作已确认冲突，也没有推进检查点 |
+| 其他链路与退出 | 两项互动均关、任一单开和双开，正常与预算耗尽退出，Broker 暂停后原号重试均通过。单独阻断弹幕持久化组时，其余四组追平，修复后补齐弹幕 |
+
+复测包括 Go 格式、`go vet ./...`、普通与竞态测试、构建所有入口，以及前端类型检查、构建和 29 个本地用例。满 500 条、跨分区重放和 499 正常弹幕加 1 坏消息也已复测。未比较新登记与此前版本的吞吐或延迟。首次 Redis 未命中需要一次按唯一索引的只读 MySQL 查询，已有登记走 Redis。
+
+测试源码和原始记录按约定保留在本地工作树。可在 `backend/` 用新标签复现。每个 `prepare` 使用独立数据卷，`fault` 接在同轮 `check` 之后，`mixed500` 接在同轮 `focused` 之后。
+
+```bash
+python3 bin/batch/round.py prepare bind-new
+python3 bin/batch/round.py binding bind-new
+python3 bin/batch/round.py prepare fail-new
+python3 bin/batch/round.py focused fail-new
+python3 bin/batch/round.py mixed500 fail-new
+python3 bin/batch/round.py prepare matrix-new
+python3 bin/batch/round.py check matrix-new
+python3 bin/batch/round.py fault matrix-new
+python3 bin/batch/round.py prepare group-new
+python3 bin/batch/round.py group group-new
+```
+
+本轮原始日志位于 `bin/batch/rounds/` 的 `bindfinal`、`failbind`、`matrixfinish` 与 `groupfinal`。曾把单组隔离用例接在有故障积压的满批库上，等待双业务就绪超时。随后按独立空卷执行单组隔离用例并通过，两次观测均保留。早期的两次满批调用因本地夹具要求标签以 `fail` 开头而跳过，以 `failbind` 的实跑结果为准。
+
+## 2026-12-03 满 500 条的批量事务（此前版本 b4fa939）
+
+以下记录保留该提交当时的冲突停止行为。当前分支使用上节的隔离规则。
 
 点赞和弹幕 Worker 的默认上限由 50 条改为 500 条 Kafka 记录。首条等待 50 毫秒或累计达到 1 MiB 也会刷新。低流量、停机收尾和字节边界处都使用同一个批量入口。旧的 `PersistLike`、弹幕 `Persist`、逐条写库与逐条提交位移的回退已删除。每条事件仍保留自己的身份与业务效果。[默认配置](../../../backend/internal/config/config.go) · [点赞仓储](../../../backend/internal/likes/persistence.go) · [弹幕仓储](../../../backend/internal/danmaku/persistence_batch.go)
 

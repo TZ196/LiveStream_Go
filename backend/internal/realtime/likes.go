@@ -32,6 +32,11 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 	err = manager.publishLike(ctx, proof, event)
 	cancel()
 	if err != nil {
+		if errors.Is(err, likes.ErrRequestConflict) {
+			raw, _ := json.Marshal(map[string]any{"version": 1, "type": "ERROR", "request_id": input.RequestID, "event_id": nil,
+				"data": map[string]any{"action": "LIKE", "code": "REQUEST_CONFLICT", "outcome": "rejected", "retryable": false, "message": "该点赞编号已用于其他次数或场次。"}})
+			client.enqueue(raw)
+		}
 		return true
 	}
 	ack, _ := json.Marshal(map[string]any{"version": 1, "type": "ACK", "request_id": event.RequestID, "event_id": event.EventID, "data": map[string]any{"status": "accepted", "accepted_via": "kafka", "accepted_at": nil}})
@@ -48,6 +53,9 @@ func (manager *Manager) publishLike(ctx context.Context, proof ticket, event lik
 	active, err := manager.rooms.ActiveSession(ctx, proof.roomID)
 	if err != nil || active.ID != proof.sessionID {
 		return errors.New("直播场次已改变")
+	}
+	if err := manager.current.Load().initializer.BindRequest(ctx, event); err != nil {
+		return err
 	}
 	return manager.producer.PublishLike(ctx, event)
 }
