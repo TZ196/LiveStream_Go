@@ -105,7 +105,7 @@ sequenceDiagram
 | --- | --- | --- |
 | 已实现，有专项验收 | 单 API 的真实双窗口验证了同房保持 1 人、跨房转移和失败握手保留旧连接。隔离环境实际回退过点赞 AOF，恢复后原请求重试、计数维持 12。[归属报告](verification/reports/ws-presence.md)、[点赞报告](verification/reports/like-recovery.md#实际结果) | 完整的多 API 广播、全局人数，以及恢复过程中第二次掉电后的自动接管。 |
 | 从源码可以定位 | 每场一次广播随观众数线性增加入队次数。近期集合每次插入可能扫描已有 JSON 成员。每个 MySQL 池有上限。[分发代码](../backend/internal/realtime/danmaku_delivery.go)、[缓存脚本](../backend/internal/danmaku/lua/recent_add.lua)、[连接池](../backend/internal/database/mysql.go) | 当前瓶颈必在某一处，或扩大队列就能提升持续吞吐。 |
-| 已知风险与规划 | 同一点赞请求改次数可能先收到 Kafka 接受确认，之后阻断投影。跨 API 业务分发、全局人数和小时级容量仍待补。[投影冲突](../backend/internal/likes/projection.go)、[当前待解决问题](status.md#待解决问题) | 点赞坏消息已自动隔离、支持万人热房或具有生产容量结论。 |
+| 已知风险与规划 | 缺少可信原始点赞时保留进度，等待核对。跨 API 分发、全局人数和长时容量仍待验证。[点赞验收](verification/reports/worker-batch-persistence.md) · [待解决问题](status.md#待解决问题) | 各类 SQL 故障都可以跳过，或支持万人热房。 |
 
 ### 题库怎么用
 
@@ -218,7 +218,7 @@ API 持有真实 WebSocket，处理准入、发布及实时分发。Worker 独�
 - 独立订阅
 - 端到端观察点
 
-**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L202) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence.go#L71)
+**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L202) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence_batch.go)
 
 **考察目的：** 看候选人能否给成功定义边界，并解释三个不同时间点。
 
@@ -543,7 +543,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - InnoDB 事务
 - 等待与超时
 
-**问题来源：** [MySQL 打开与参数](../backend/internal/database/mysql.go) · [弹幕持久化事务](../backend/internal/danmaku/persistence.go) · [Go 连接池说明](https://go.dev/doc/database/manage-connections)
+**问题来源：** [MySQL 打开与参数](../backend/internal/database/mysql.go) · [弹幕持久化事务](../backend/internal/danmaku/persistence_batch.go) · [Go 连接池说明](https://go.dev/doc/database/manage-connections)
 
 **考察目的：** 识别把 ORM、数据库连接与事务混成一个概念的问题。
 
@@ -1822,8 +1822,8 @@ Worker 在一个数据库事务内完成幂等核对、业务写入和分区检�
 
 1. 从持久化记录核对相同业务身份与内容，确认已处理便继续维护进度。冲突要单独处置。
 2. 若进程在两步之间退出，组会从更高位置开始，数据库可能永久缺这条，自动重放的安全条件被破坏。
-3. 消费循环禁用自动提交，一次取一条处理，用 BlockRebalanceOnPoll 把本次处理与提交放在受控区间，再 AllowRebalance。单条操作要有截止时间。
-4. 只能提交连续成功的前缀，不能越过慢记录或失败记录。还要让撤销分区时停止新任务并协调在途事务。当前逐条路径更易验证。
+3. Worker 禁用自动提交，以 BlockRebalanceOnPoll 保护收集、事务写入及 Kafka 提交。处理完本轮已取记录后才 AllowRebalance，整批共用从首条开始的期限。
+4. 只能提交连续成功的前缀，不能越过慢记录或失败记录。还要让撤销分区时停止新任务并协调在途事务。当前每个 Worker 成员串行提交批次。
 
 </details>
 
@@ -1997,7 +1997,7 @@ Redis 中一个用户只有一份当前归属，本机替换可直接关闭旧�
 1. 连 event_id 都解析不出的消息也要记录。用消费组、Topic ID、分区和原始 offset 唯一定位，重复隔离仍认得原条目。
 2. Worker 在同一事务保存隔离记录与数据库检查点。实时组先持久隔离、再记实时进度，之后才提交 Kafka 位移。
 3. 依赖错误与永久坏数据不同。无法可靠留证时不提交这条，继续退避并暴露积压，依赖恢复后才能继续。
-4. 可回建的最近缓存组有自己的日志和跳过路径。点赞冲突目前会阻断投影，缺少同等级的业务隔离和恢复约定。
+4. 最近缓存组单独记录和处理坏消息。点赞实时组等待 Worker 对这个位置的裁定，只对有效原版更新总数和榜单。
 
 </details>
 
@@ -2315,7 +2315,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 批量事务
 - 反压与公平
 
-**问题来源：** [逐条持久化路径](../backend/internal/danmaku/persistence.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L113) · [部署约束](../deployments/docker/compose.yaml)
+**问题来源：** [批量持久化路径](../backend/internal/danmaku/persistence_batch.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L113) · [部署约束](../deployments/docker/compose.yaml)
 
 **考察目的：** 考察面对量级题时，能否提出有数据口径的扩展步骤。
 
@@ -2334,7 +2334,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 一分钟一百万条平均约每秒 1.67 万条，还要问峰值、热房分布、文本大小以及完成时限。Kafka 可缓冲生产与持久化的速率差，需要给积压规定可恢复的上限。当前弹幕新请求台账上限为 100,000，条目按请求时间加 25 小时到期。新编号达到上限会被拒绝，因此单靠 Kafka 无法接下题设流量。
 
 1. 估算单位时间净积压、消息字节量、保留期和追平窗口。持续流量超过处理率必须增加处理能力或限制新输入。如果改成一秒内到齐，则按每秒一百万个入口请求重新估算。
-2. 设计分区内小批次事务，批量写唯一事件与连续检查点，限制条数、字节数和最长等待。失败批次拆分定位坏记录，重放仍检查身份与内容。
+2. 当前 Worker 按条数、字节数和等待时间收集批次。批内核对重复身份，可定位的永久异常与正常弹幕、各分区检查点一起提交，数据库故障整批重试。
 3. 弹幕新登记还会查 SQL 历史、走审核和 Redis，热门房间广播成本取决于观众数。应用入口、Broker、MySQL、Redis 与出口带宽要分别测。
 4. 可设计每房公平配额、按积压年龄分级准入并提示稍后再试，预留消费与管理流量。当前已有用户房间限频，按热点自动降载尚待实现。
 
@@ -2432,7 +2432,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 
 ### 问题编号：056　点赞冲突的修复代价
 
-**面试问题：** 同一点赞请求先发 3 次后改成 5 次，为什么会影响整套点赞？你会怎样修？
+**面试问题**　同一编号先提交 3 赞、再改成 5 赞，哪一次有效？如果旧日志已经有两条，Worker 怎样处理？
 
 **考察知识点：**
 
@@ -2441,9 +2441,9 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 隔离与对账
 - 可用性
 
-**问题来源：** [接受入口](../backend/internal/realtime/likes.go) · [投影冲突映射](../backend/internal/likes/projection.go) · [点赞恢复门控](../backend/cmd/api/likes.go) · [房间门控](../backend/internal/realtime/manager.go#L279)
+**问题来源**　[点赞入口登记](../backend/internal/likes/requests.go) · [批量落库](../backend/internal/likes/persistence_batch.go) · [实时与恢复核对](../backend/internal/likes/quarantine.go)
 
-**考察目的：** 检验能否主动承认一个能从当前代码推出的真实缺陷，并提出可验证的修复。
+**考察目的**　解释入口登记、Broker 接受与最终计数的边界。
 
 **追问链：**
 
@@ -2457,18 +2457,18 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 <details>
 <summary>查看口述示例与逐层回答</summary>
 
-两次发布可能都获 Broker 接受，因为点赞入口没有像弹幕那样先把该请求号和内容绑定。实时投影遇到同事件号异指纹时进入 BLOCKED，受门控的房间创建和关播等操作也受影响。
+当前实现以第一次成功登记的业务内容为准。同号重发原数量沿用事件编号，改发 5 赞在进入 Kafka 前就会被拒绝。
 
 1. 需要确定哪份内容是有效业务输入，并保持实时与数据库两条路径裁决一致，否则在线数字和历史恢复可能互相矛盾。
-2. 提案是在接受前原子绑定用户、请求、场次与次数。相同内容返回原结果或重试，异内容在入口拒绝。发布结果未知时仍保留原绑定。
-3. 为消费端设计耐久隔离、分区连续进度和人工核对规则，实时组与持久化组使用相同裁决。仅在可证明其余事件正确时缩小阻断范围。
+2. 登记先于发布，只固定内容。Broker 确认才向客户端返回 ACK，发送结果未知时仍按原号、原数量重试。
+3. 旧日志按已有可信明细或本分区的首条有效事件核对。已确认的冲突与其他正常明细一起落库，实时组按同一裁定计数。原始明细自身有矛盾时保留进度。
 4. 并发提交同号同内容与同号异内容，插入 ACK 丢失和 Worker 重放，核对接受响应、两侧总数、隔离记录和后续分区进度，再验证无关房间可继续操作。
 
 </details>
 
 **回答深度：** 高级
 
-**真实性标记：** 代码可验证。冲突隔离与修复闭环属于设计规划。
+**真实性标记**　已在隔离环境验证同号改数、并发登记、Worker 离线、隔离写入失败与重建。[验证报告](verification/reports/worker-batch-persistence.md)
 
 <a name="challenge"></a>
 
@@ -2495,7 +2495,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 | [045 永久坏消息与隔离进度](#q045) | 数据库故障算不算应跳过的坏消息？ |
 | [051 对照压测与测量口径](#q051) | 4,430 个 ACK 实际证明了哪件事？ |
 | [052 多 API 广播和人数](#q052) | 只增加 API 进程为什么有人看漏？ |
-| [056 点赞冲突的修复代价](#q056) | 同请求改次数为什么会影响其他房间？ |
+| [056 点赞冲突的修复代价](#q056) | 同一编号改了次数，入口、Worker 和实时计数怎样取得一致？ |
 
 <a name="highlights"></a>
 
@@ -2549,7 +2549,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 
 | 优先级 | 证据与触发场景 | 候选改法及如何验收 |
 | --- | --- | --- |
-| 高 | **点赞异内容冲突会扩大故障范围。** 已接受消息在投影时发生指纹冲突，进入 BLOCKED，并影响部分房间变更。[投影实现](../backend/internal/likes/projection.go)、[准入门控](../backend/internal/realtime/manager.go#L279) | 入口绑定请求身份与次数，给历史冲突定义两组一致的隔离裁决。用同号异内容、重放与无关房间操作同时验证。[056](#q056) |
+| 高 | **已有原始明细无法核实。** 入口或 Worker 无法确认原版时保护原进度，修复需核对原始记录。[点赞恢复](../backend/internal/likes/recovery.go) | 查证已落库的冻结事件、有效次数与该 Kafka 位置的原文，再判断能否继续。[056](#q056) |
 | 高 | **单 Broker 单副本。** 已确认记录依赖本地唯一副本，磁盘级故障会影响可恢复性。[Compose](../deployments/docker/compose.yaml) | 多副本及最小同步副本配置需要独立部署验证，检查缺副本时的拒写和重新选主后的已确认记录。[012](#q012) |
 | 高 | **Redis 的业务键和可回填缓存共用资源。** 目前指定 noeviction，未设显式 maxmemory 和自动阈值保护。重建还需容纳新旧 epoch。[部署配置](../deployments/docker/compose.yaml)、[重建流程](../backend/internal/likes/recovery.go) | 测各类键实占、持续增长与重建峰值，再设置内存预算、告警和保留去重证据的准入措施。[037](#q037) |
 | 高 | **弹幕存在无法快速确认的旧请求。** Redis 身份变化时，冻结记录缺失且 SQL 尚无结果，成功与否可能长期未知。[请求账本](../backend/internal/danmaku/requests.go)、[当前状态](status.md#待解决问题) | 保留原请求和可见的待核对状态。若产品要求可查询终局，评估耐久请求表与事务外发，并重定义 ACK。[055](#q055) |
@@ -2588,7 +2588,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 | 18 | [052 多 API 广播和人数](#q052) | 解释多开实例后立即暴露的三个缺口。 |
 | 19 | [046 ACK 快、广播慢](#q046) | 用分段观察替代盲查。 |
 | 20 | [047 MySQL 连接池耗尽](#q047) | 数据库慢和连接池满是常见连环问。 |
-| 21 | [056 点赞冲突的修复代价](#q056) | 正面解释一个会扩大故障面的缺陷。 |
+| 21 | [056 点赞冲突的修复代价](#q056) | 解释同号冲突如何裁定，以及什么情况下需要阻断。 |
 | 22 | [032 历史游标与复合索引](#q032) | 从 SQL 谓词推索引及验证方法。 |
 | 23 | [048 Kafka 分区积压](#q048) | 分区倾斜直接决定扩容收益。 |
 | 24 | [026 锁范围与退出竞态](#q026) | 能从连接快照继续讲竞争与退出。 |

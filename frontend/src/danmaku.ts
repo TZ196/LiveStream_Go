@@ -242,7 +242,7 @@ export function useRoomDanmaku(token: string, userId: string, roomId: string, ch
       clearTimeout(historyTimer)
       historyTimer = setTimeout(() => { historyTimer = undefined; if (!stopped) void loadHistory() }, 500)
     }
-    if (frame.type === 'ERROR') {
+    if (frame.type === 'ERROR' && data.action !== 'LIKE') {
       batch.message = typeof data.message === 'string' ? data.message : '弹幕结果需要核对。'
       if (data.outcome === 'rejected' && data.retryable !== true) {
         pending = pending.filter(item => item !== batch)

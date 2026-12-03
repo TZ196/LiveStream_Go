@@ -5,11 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
-	mysqlerror "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -51,9 +51,6 @@ func (message Message) Event() Event {
 	return event
 }
 
-// sameEvent 比较两份冻结事件的完整字段，区分幂等重放和内容冲突。
-func sameEvent(first, second Event) bool { return first == second }
-
 // FindRequest 按用户和请求编号查回已落库事件，供超时重试核对接受结果。
 func (repository *Repository) FindRequest(ctx context.Context, user, request string) (Event, bool, error) {
 	var message Message
@@ -67,69 +64,22 @@ func (repository *Repository) FindRequest(ctx context.Context, user, request str
 	return message.Event(), true, nil
 }
 
-// Persist 在同一事务中保存业务事件和本组位置。重复写必须核对全部冻结字段。
-func (repository *Repository) Persist(ctx context.Context, record Record) error {
-	if record.TopicID == "" || record.NextOffset < 1 {
-		return errors.New("缺少弹幕 Topic 或位置")
+// advanceCheckpoints 在业务事务内批量推进本组分区位置，使用固定分区顺序并禁止回退。
+func advanceCheckpoints(tx *gorm.DB, topicID string, positions map[int32]int64) error {
+	partitions := make([]int32, 0, len(positions))
+	for partition := range positions {
+		partitions = append(partitions, partition)
 	}
-	event := record.Event
-	createdAt := time.UnixMilli(event.Timestamp).UTC()
-	var receivedAt *time.Time
-	if event.ServerReceivedAt > 0 {
-		value := time.UnixMilli(event.ServerReceivedAt).UTC()
-		receivedAt = &value
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
+	slots := make([]string, 0, len(partitions))
+	values := make([]any, 0, len(partitions)*4)
+	for _, partition := range partitions {
+		slots = append(slots, "(?,?,?,?)")
+		values = append(values, PersistenceGroup, topicID, partition, positions[partition])
 	}
-	// 异常时间可能在 MySQL 驱动发送前就被拒绝，应按坏数据隔离，不能误当成断连。
-	if createdAt.Year() < 1000 || createdAt.Year() > 9999 {
-		return fmt.Errorf("%w: 事件时间超出 MySQL 日期范围", ErrInvalidEvent)
-	}
-	userID, _ := strconv.ParseUint(event.UserID, 10, 64)
-	roomID, _ := strconv.ParseUint(event.RoomID, 10, 64)
-	sessionID, _ := strconv.ParseUint(event.SessionID, 10, 64)
-	// 弹幕明细及对应分区检查点在该事务内一起提交。
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row := Message{
-			EventID:           event.EventID,
-			RequestID:         event.RequestID,
-			RequestHash:       event.RequestHash,
-			UserID:            userID,
-			Username:          event.Payload.Username,
-			RoomID:            roomID,
-			SessionID:         sessionID,
-			Content:           event.Payload.Content,
-			ModerationVersion: event.ModerationVersion,
-			CreatedAt:         createdAt,
-			ServerReceivedAt:  receivedAt,
-		}
-		err := tx.Create(&row).Error
-		if err != nil {
-			var duplicate *mysqlerror.MySQLError
-			if !errors.As(err, &duplicate) || duplicate.Number != 1062 {
-				// 只把明确的数据约束错误判为永久异常；断连、死锁和表结构故障继续重试。
-				if errors.As(err, &duplicate) {
-					switch duplicate.Number {
-					case 1264, 1292, 1366, 1406, 1452, 3819:
-						return fmt.Errorf("%w: %v", ErrInvalidEvent, err)
-					}
-				}
-				return err
-			}
-			var old Message
-			if err := tx.Where("user_id = ? AND request_id = ?", userID, event.RequestID).Take(&old).Error; err != nil {
-				return err
-			}
-			if !sameEvent(old.Event(), event) {
-				return ErrConflict
-			}
-		}
-		return advanceCheckpoint(tx, record.TopicID, record.Partition, record.NextOffset)
-	})
-}
-
-// advanceCheckpoint 必须与本条业务写入或异常隔离共用事务。
-func advanceCheckpoint(tx *gorm.DB, topicID string, partition int32, nextOffset int64) error {
-	return tx.Exec(`INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES (?,?,?,?)
-        ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))`, PersistenceGroup, topicID, partition, nextOffset).Error
+	query := "INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES " + strings.Join(slots, ",") +
+		" ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))"
+	return tx.Exec(query, values...).Error
 }
 
 // ValidateCheckpoint 接受事务领先 Kafka 的正常重复窗口，但拒绝 Kafka 越过数据库或换 Topic。

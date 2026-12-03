@@ -1,5 +1,18 @@
 # 点赞重启与恢复验证
 
+## 2026-12-03 后端整合后的 Redis 故障复测
+
+在 WSL2 的两套独立空卷验证环境中分别运行 MySQL 8.4.13（V9）、Redis 7.4.7、Kafka 4.0.0、带竞态检测的 API 和 Worker。客户端走 HTTP 与 WebSocket。两个场景均先将 3 赞落库，再停 Worker、让 Kafka 接受另一批 4 赞。此时观看者看到 7 赞，MySQL 有 1 行、共 3 赞。
+
+| 已注入的故障 | 实际观察 |
+| --- | --- |
+| 真正停止 Redis 容器，API 仍在运行，保留 AOF 数据卷 | 就绪接口报告点赞离开 READY。Redis 停机期间启动 Worker，Kafka 持久化组追平，MySQL 达到 2 行、7 赞。原卷重启后 Redis 运行编号改变，校验通过并沿用原计数代次。客户端重连后用原编号重发 4 赞，总数、个人数、榜单、MySQL 均保持 7 |
+| API 与 Worker 停止后重启 Redis，清空专用 Redis，再启动 API | 接口进入 RECOVERING，Worker 尚未运行时 MySQL 仍为 3 赞。启动 Worker 后，积压的 4 赞落库，API 从完整明细构建并切换到新代次。重连重发仍用同一个事件编号，四处计数都是 7，MySQL 仍为 2 行 |
+
+两个场景各自停止并回收其进程和容器。原始记录保留在本地 `backend/bin/batch/rounds/redisintact/`、`redisempty/` 的 `redis-outage.log` 和同轮业务观测文件。复现时在 `backend/` 使用新的独立标签执行 `python3 bin/batch/round.py prepare redisintact-new` 和 `python3 bin/batch/round.py redis_outage redisintact-new`，完整丢失场景使用 `redisempty-new`。这两次测量覆盖功能恢复，未测生产恢复时限。[恢复协调](../../../backend/internal/distribution/likes.go) · [核对和重建](../../../backend/internal/likes/recovery.go)
+
+## 2026-11-24 初次恢复验证
+
 日期：2026-11-24。基于 main `4924618`，在任务分支 `feat/redis-like-recovery` 实施。恢复边界以[可靠性设计](../../design/reliability.md)、[数据设计](../../design/database.md)、[HTTP](../../design/api-spec.md)和[WebSocket](../../design/websocket-protocol.md)为准。
 
 ## 范围与实现

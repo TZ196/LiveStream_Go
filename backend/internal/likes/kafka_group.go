@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TZ196/LiveStream_Go/backend/internal/config"
 	"github.com/twmb/franz-go/pkg/kerr"
 )
 
@@ -98,6 +99,42 @@ func (group *ConsumerGroup) Run(ctx context.Context, process func(context.Contex
 	}
 	wg.Wait()
 	return cause
+}
+
+// RunBatch 为每个持久化成员保留独立批次；一名成员失败只停止本业务组的新拉取。
+func (group *ConsumerGroup) RunBatch(ctx, processing context.Context, options config.WorkerBatch, repository *PersistenceRepository) error {
+	if err := options.Validate(); err != nil {
+		return err
+	}
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	var first sync.Once
+	var cause error
+	for _, member := range group.members {
+		wg.Add(1)
+		// 拉取受组取消控制；已取批次仍受 Worker 处理期限和退出预算控制。
+		go func() {
+			defer wg.Done()
+			if err := member.RunBatch(groupCtx, processing, options, repository); err != nil {
+				first.Do(func() {
+					cause = err
+					cancel()
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	return cause
+}
+
+// PendingRecords 只读取固定成员集合中的原子计数，供进程退出报告使用。
+func (group *ConsumerGroup) PendingRecords() int64 {
+	var total int64
+	for _, member := range group.members {
+		total += member.buffered.Load()
+	}
+	return total
 }
 
 // Close 供维护任务关闭组资源；常驻进程传入共享退出预算。

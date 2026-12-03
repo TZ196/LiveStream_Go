@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/TZ196/LiveStream_Go/backend/internal/config"
@@ -11,20 +12,29 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// consumeLikes 逐条持久化点赞，恢复检查阻断时只停本组。
+// consumeLikes 批量持久化点赞，恢复检查阻断时只停本组。
 // 退出时将仍需关闭的消费组交还给 run，使用同一份进程退出预算。
-func consumeLikes(ctx context.Context, cfg config.Likes, repository *likes.PersistenceRepository, groupState *prometheus.GaugeVec) *likes.ConsumerGroup {
+func consumeLikes(
+	ctx, processing context.Context,
+	cfg config.Likes,
+	batch config.WorkerBatch,
+	repository *likes.PersistenceRepository,
+	groupState *prometheus.GaugeVec,
+	active *atomic.Pointer[likes.ConsumerGroup],
+) *likes.ConsumerGroup {
 	for ctx.Err() == nil {
 		check, cancel := context.WithTimeout(ctx, 15*time.Second)
 		group, err := likes.OpenConsumerGroup(check, cfg.Brokers, "live-persistence", cfg.PersistenceConsumers, repository.ValidatePersistenceStartup)
 		cancel()
 		if err == nil {
+			active.Store(group)
 			groupState.WithLabelValues("live-persistence").Set(1)
 			slog.Info("persistence_consumer_running", "group", "live-persistence", "state", "RUNNING")
-			err = group.Run(ctx, repository.PersistLike)
+			err = group.RunBatch(ctx, processing, batch, repository)
 			if ctx.Err() != nil {
 				return group
 			}
+			active.Store(nil)
 			closing, done := context.WithTimeout(ctx, 5*time.Second)
 			err = errors.Join(err, group.CloseContext(closing))
 			done()

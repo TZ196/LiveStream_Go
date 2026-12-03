@@ -48,11 +48,16 @@
 - [P2：房间管理及主干合并复查](verification/reports/p2.md)
 - [Kafka 点赞 Producer 基础验证](verification/reports/kafka-producer.md)
 - [点赞链路阶段验证](verification/reports/likes-chain.md)
+- [批量点赞与两组消费的历史验证](verification/reports/batched-likes.md)
+- [场次点赞榜与历史补建验证](verification/reports/like-leaderboard.md)
+- [点赞锁等待、Kafka 分区交接与重放验证](verification/reports/like-lock-rebalance.md)
+- [本地短时负载工具与采样结果](verification/reports/soak-tool.md)
 - [Backend 精简重构与点赞回归](verification/reports/backend-refactor.md)
 - [点赞 Redis 正常重启与异常恢复](verification/reports/like-recovery.md)
 - [弹幕、AC 审核与双业务隔离](verification/reports/danmaku.md)
 - [最近弹幕缓存与服务端时间](verification/reports/recent-danmaku.md)
 - [后端超时边界、退出验证与面试回答](verification/reports/backend-timeouts.md)
+- [Worker 批量持久化交付与检查边界](verification/reports/worker-batch-persistence.md)
 - [后端结构调整与四种互动开关的行为对照](verification/reports/backend-structure.md)
 
 ## 维护约定

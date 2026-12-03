@@ -58,17 +58,21 @@ func (recovery *Recovery) Check(ctx context.Context) (*ProjectionRepository, *Pr
 	if err = admin.requireInactive(ctx); err != nil {
 		return nil, nil, err
 	}
-	persistence := NewPersistenceRepository(recovery.db)
-	epoch, err := persistence.ProjectionEpoch(ctx, recovery.fallback, admin.topicID)
-	if err != nil {
-		return nil, nil, err
-	}
-	projection, _ := NewProjectionRepository(recovery.client, epoch)
-	projection.topicID = admin.topicID
+	// 首次使用的判断须在创建 projection_state 之前完成。
+	projection := &ProjectionRepository{client: recovery.client, topicID: admin.topicID}
 	projection.runID, err = redisRunID(ctx, recovery.client)
 	if err != nil {
 		return nil, nil, err
 	}
+	if err = recovery.prepareRequestLedger(ctx, admin, projection); err != nil {
+		return nil, nil, err
+	}
+	persistence := NewPersistenceRepository(recovery.db)
+	projection.epoch, err = persistence.ProjectionEpoch(ctx, recovery.fallback, admin.topicID)
+	if err != nil {
+		return nil, nil, err
+	}
+	epoch := projection.epoch
 	initializer := NewProjectionInitializer(recovery.db, projection)
 	var missing bool
 	err = recovery.db.WithContext(ctx).Raw(`SELECT EXISTS (
@@ -113,7 +117,7 @@ func (recovery *Recovery) Check(ctx context.Context) (*ProjectionRepository, *Pr
 		}
 		projected[partition] = current
 	}
-	if err = admin.verifyReplay(ctx, recovery.brokers, projection, starts, committed, projected); err != nil {
+	if err = admin.verifyReplay(ctx, recovery.brokers, projection, persistence, starts, committed, projected); err != nil {
 		return nil, nil, err
 	}
 	currentRun, err := redisRunID(ctx, recovery.client)
@@ -167,6 +171,9 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 	if err != nil {
 		return nil, nil, err
 	}
+	if err = recovery.prepareRequestLedger(ctx, realtime, projection); err != nil {
+		return nil, nil, err
+	}
 	complete := false
 	activationStarted := false
 	// 启用切换前失败时只清理本次临时版本，已经开始切换则保留可核对的数据。
@@ -205,6 +212,9 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 		if err := snapshot.validateCheckpoints(ctx, realtime.topicID, barrier, true); err != nil {
 			return fmt.Errorf("%w: %v", ErrRecoveryBlocked, err)
 		}
+		if err := snapshot.validateFailedHistory(ctx, realtime.topicID, barrier); err != nil {
+			return err
+		}
 		if err := snapshot.validateRecoveryHistory(ctx); err != nil {
 			return err
 		}
@@ -238,6 +248,21 @@ func (recovery *Recovery) Rebuild(ctx context.Context) (*ProjectionRepository, *
 			}
 			if len(events) == 0 {
 				break
+			}
+			// 仍在请求窗口内的原始登记必须与 MySQL 对得上，批量读取避免每条事件访问 Redis。
+			keys := make([]string, len(events))
+			for i, event := range events {
+				keys[i] = projection.requestPrefix() + event.EventID
+			}
+			registered, err := recovery.client.MGet(ctx, keys...).Result()
+			if err != nil {
+				return err
+			}
+			for i, value := range registered {
+				event := events[i]
+				if value != nil && value != strconv.FormatUint(event.UserID, 10)+":"+event.RequestHash {
+					return fmt.Errorf("%w: 点赞请求登记与历史明细不一致", ErrRecoveryBlocked)
+				}
 			}
 			pipe := recovery.client.Pipeline()
 			for _, event := range events {
@@ -406,6 +431,15 @@ func (repository *ProjectionRepository) CheckInstance(ctx context.Context) error
 	}
 	if repository.topicID != "" && identity != repository.topicID+":"+repository.runID {
 		return fmt.Errorf("%w: Redis 投影身份发生变化", ErrProjectionRecovery)
+	}
+	if repository.topicID != "" {
+		ledger, err := repository.client.Get(ctx, repository.requestPrefix()+"identity").Result()
+		if errors.Is(err, redis.Nil) || err == nil && !strings.HasPrefix(ledger, repository.topicID+":"+repository.runID+":") {
+			return fmt.Errorf("%w: 点赞请求账本身份改变", ErrProjectionRecovery)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

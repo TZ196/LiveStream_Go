@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 
@@ -31,6 +32,11 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 	err = manager.submitLike(ctx, event)
 	cancel()
 	if err != nil {
+		if errors.Is(err, likes.ErrRequestConflict) {
+			raw, _ := json.Marshal(map[string]any{"version": 1, "type": "ERROR", "request_id": input.RequestID, "event_id": nil,
+				"data": map[string]any{"action": "LIKE", "code": "REQUEST_CONFLICT", "outcome": "rejected", "retryable": false, "message": "该点赞编号已用于其他次数或场次。"}})
+			client.enqueue(raw)
+		}
 		return true
 	}
 	ack, _ := json.Marshal(map[string]any{"version": 1, "type": "ACK", "request_id": event.RequestID, "event_id": event.EventID, "data": map[string]any{"status": "accepted", "accepted_via": "kafka", "accepted_at": nil}})
@@ -44,7 +50,7 @@ func (manager *Manager) submitLike(ctx context.Context, event likes.LikeEvent) e
 		return err
 	}
 	defer manager.endLikePublish()
-	return manager.likeService.Submit(ctx, event)
+	return manager.likeService.Submit(ctx, event, manager.current.Load().initializer)
 }
 
 // readLikeCount 兼容旧客户端的空对象；新请求只接收正的 int64 点击数。

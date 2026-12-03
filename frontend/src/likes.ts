@@ -217,6 +217,14 @@ export function useRoomLikes(token: string, userId: string, roomId: string, shar
       save()
       scheduleSend()
     } else board.receive(message.type, data)
+    if (message.type === 'ERROR' && data.action === 'LIKE' && data.code === 'REQUEST_CONFLICT'
+      && data.outcome === 'rejected' && pending.some(batch => batch.requestId === message.request_id)) {
+      pending = pending.filter(batch => batch.requestId !== message.request_id)
+      save()
+      notice.value = '这批点赞的编号已被使用，原来的点赞次数已保留。'
+      scheduleSend()
+      return
+    }
     if (message.type === 'ACK' && data.status === 'accepted' && typeof message.request_id === 'string') {
       pending = pending.filter(batch => batch.requestId !== message.request_id)
       save()

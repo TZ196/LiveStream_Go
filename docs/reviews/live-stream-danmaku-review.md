@@ -42,7 +42,7 @@
 | REF-02：消息外壳与类型分发。证据：`internal/model/message.go:29`、`internal/ws/dispatcher.go:8` | 新增消息类型时，不把所有处理逻辑塞进读循环 | 借鉴分发机制，沿用我们的版本、请求身份及错误契约；按类型校验输入并调用业务 Service，传输 DTO 不直接复用数据库 Model | P3/P4，API/协议；WS-03、COUNT-01、IDEM-02 |
 | REF-03：锁内复制房间连接引用，锁外分发。证据：`internal/ws/manager.go:400`，`broadcastToLocalClients` | 缩短房间共享状态的锁持有时间，减少加入、退出与广播竞争 | 采用短临界区快照；允许快照中的连接已退出，发送路径检查退出状态且清理幂等。保留同房间分发顺序，不直接引入共享任务池并发广播 | P3，API/RoomHub；ROOM-03、WS-03 至 WS-05；P5 核对日志顺序 |
 | REF-04：有界队列隔离接收、分发和连接写入。证据：`internal/ws/client.go:14`、`internal/ws/manager.go:69/156` | 吸收短时突发，防止单个慢连接拖住房间 | 采用容量预算与明确的满队列处理。我们的慢连接策略及初始参数以 [架构](../design/architecture.md) 为准；不照搬 4096 条队列或满后只丢消息的处理 | P3，API/验证；WS-04、PERF-01 |
-| REF-05：按条数或等待时间触发批量写库。证据：`internal/consumer/handler.go:343`，`dbWorker` | 高负载减少数据库往返；低负载也能及时写入 | 分区批量与双触发条件延后至有测量依据后实施；本轮先逐条事务，保留事件身份和位移，事务成功后才推进连续位置。批次参数引用 [架构](../design/architecture.md)，失败规则引用 [可靠性设计](../design/reliability.md) | P6，Worker/数据；KAFKA-02 至 KAFKA-05 |
+| REF-05：按条数或等待时间触发批量写库。证据：`internal/consumer/handler.go:343`，`dbWorker` | 高负载减少数据库往返；低负载也能及时写入 | 2026-12-03 已在真实 Worker 验证默认 500 条和故障整批回滚，弹幕永久异常与正常明细一起提交。吞吐及缓冲池调整效果尚未测量。参数见 [架构](../design/architecture.md)，规则见 [可靠性设计](../design/reliability.md)，证据见[交付报告](../verification/reports/worker-batch-persistence.md) | P6，Worker/数据；KAFKA-02 至 KAFKA-05 |
 | REF-06：独立客户端及负载生成程序。证据：`cmd/client/main.go:35`、`cmd/benchmark/main.go:188` | 脱离页面调试协议，控制房间分布、连接和发送负载 | P3 按调试需要建立小型协议客户端；P8 建立参数化负载工具，加入身份认证、事件与接收连接标识、延迟采样、排空核对和退出回收 | P3/P8，API/验证；WS-01 至 WS-04、PERF-01、PERF-02 |
 
 REF-01 的单读、单写与 Gorilla 的并发约束一致；同一连接的常规写操作须由应用自行协调，见 [Gorilla 包文档](https://pkg.go.dev/github.com/gorilla/websocket#hdr-Concurrency)。这解释了设计依据，不代表参考项目的所有客户端都已满足该约束。

@@ -20,7 +20,7 @@ Hertz 通过 WithTransport 显式使用 Go 标准网络实现，使监听错误�
 
 live-realtime 在持有 RoomHub 的 API Server 内运行，负责实时事件去重、Redis 点赞投影和广播。live-persistence 在 Worker 内运行，负责 MySQL 事件持久化和消费检查点；P4 非法事件暂停，P6 增加可靠隔离。两组都读取完整事件流，每组默认 4 个可配置成员，各自分担 16 个分区。实时成员共用同一个 API 内的连接管理器，每个活跃场次仅保留一个最高版本的待推送快照。API 每 200 毫秒广播有变化的场次总数。另一个每秒运行的任务合并名次变化，并向点赞者在本场的所有连接推送个人累计数。公共榜单按在线场次缓存最多 100 个用户名，最后一个连接离开时释放缓存。
 
-票据和连接归属由 API 管理，RoomHub 统计本机在线人数。MySQL 用户及房间的 HTTP 写入由 API 完成。点赞以 Kafka Broker 确认为接受边界；仅实时消费者对 Redis 点赞投影去重和累加，Worker 独立消费并落 MySQL，Producer 不在发布前直接增加点赞数。点赞发布前不读写 Redis 请求记录；弹幕请求状态归其 Service 管理。两类事件的 `timestamp` 由客户端 UUIDv7 request_id 确定；弹幕 V2 另有冻结的服务端接收时间，供最近缓存使用。
+票据和连接归属由 API 管理，RoomHub 统计本机在线人数。MySQL 用户及房间的 HTTP 写入由 API 完成。点赞以 Kafka Broker 确认为接受边界；仅实时消费者对 Redis 点赞投影去重和累加，Worker 独立消费并落 MySQL，Producer 不在发布前直接增加点赞数。点赞入口在 Redis 固定同一请求的数量与场次，缺少 Redis 登记和已处理标记时按索引核对 MySQL 历史。弹幕请求状态归其 Service 管理。两类事件的 `timestamp` 由客户端 UUIDv7 request_id 确定；弹幕 V2 另有冻结的服务端接收时间，供最近缓存使用。
 
 ## 模块责任
 
@@ -74,7 +74,7 @@ P2 沿用相同分层，在入口新增 Room Repository → Room Service。HTTP 
 
 API 入口组装各业务依赖，最近弹幕缓存由独立消费组更新。Worker 为两类事件各保留一条持久化循环和各自的故障处理。P7 应用镜像仍待建立。[后端源码导航](../../backend/ARCHITECTURE.md) · [结构调整前后对照](../verification/reports/backend-structure.md)
 
-点赞消费者解码后取得事件、Topic 身份、分区和下一条位置。API 的 `distribution.Likes.Run` 协调暂停、排空与复查。`deliver` 依次完成场次初始化、Redis 原子投影和本场内存同步。Worker 完成自己的数据库事务后提交位移。[实时消费](../../backend/internal/distribution/likes.go) · [场次状态](../../backend/internal/realtime/audience.go) · [持久化循环](../../backend/cmd/worker/likes.go)
+API 的 `distribution.Likes.Run` 协调暂停、排空与复查。`deliver` 核对请求登记或 Worker 的历史裁定，再更新有效点赞的 Redis 总数、榜单与房间推送。Worker 独立批量写入有效明细、可确认的异常和分区检查点。两个消费组各自提交位移。[实时组](../../backend/internal/distribution/likes.go) · [Worker 点赞入口](../../backend/cmd/worker/likes.go)
 
 点赞保留原 Kafka 收发与恢复，弹幕在自己的包中维护独立收发与校验；Redis 和 MySQL 操作归仓储。本轮不额外建设 messaging 或审核微服务。外部依赖发生故障时沿用恢复设计中的处理、检查点和复查规则。
 
@@ -94,7 +94,7 @@ API 入口组装各业务依赖，最近弹幕缓存由独立消费组更新。W
 | WebSocket 接入 | 默认 6 秒，到首屏实际写出为止；长期连接独立维护 |
 | 写入超时、心跳发送间隔、无响应超时 | 5 秒、20 秒、60 秒 |
 | 每业务 Producer 在途与 SDK 缓冲 | 最多 10000 条、16 MiB 消息字节；不是进程内存或实测吞吐上限 |
-| Worker 处理 | 成员串行处理，逐条事务及提交；单条业务预算 10 秒 |
+| Worker 处理 | 每成员独立批次，默认 500 条、首条等待 50ms、消息内容 1 MiB 任一触发；从首条入批起共用 10 秒处理及提交预算 |
 
 每连接一个业务读循环和一个业务写循环；所有 ACK、错误、广播进入写队列。队列满或写超时则关闭该慢连接，不阻塞整房间。不要将每条消息转换成无上限 goroutine。RoomHub 移除连接、房间关闭和进程退出共享幂等清理路径。Gorilla 对并发读写的限制见 [包文档](https://pkg.go.dev/github.com/gorilla/websocket#hdr-Concurrency)。
 
@@ -105,6 +105,10 @@ RoomHub 的本地锁同时保护账号归属变化和人数快照。同场换窗
 弹幕已采用短临界区复制连接引用，再在锁外尝试入队；快照不延长连接的业务有效期，发送与退出竞态通过退出状态及幂等清理处理。按分发顺序向同房间连接入队，不让共享 Worker 池并行打乱该房间相邻弹幕。该思路对应 [REF-03 与 ISSUE-07](../reviews/live-stream-danmaku-review.md)；对象池等分配优化待有测量依据再引入。
 
 同用户同房间保持分区日志顺序，不同用户可跨分区。场次串行分发统一单 API 的投递次序，不解释为墙钟全序或多 API 顺序。点赞可跨分区处理，点赞之间以及点赞与弹幕之间没有全局顺序；点赞投影依赖幂等与原子累加。每分区串行处理批次，先实现正确的连续提交，再考虑并行优化。
+
+Worker 的两个持久化组使用专用 `RunBatch` 入口，API 的实时组与最近缓存组仍使用原入口。每个成员一次只处理一个批次，数量、等待与字节参数由 `LIVESTREAM_WORKER_BATCH_SIZE`（1–1000）、`LIVESTREAM_WORKER_BATCH_WAIT`（大于零至 1s）、`LIVESTREAM_WORKER_BATCH_MAX_BYTES`（64 KiB–16 MiB）配置。等待从第一条消息开始，不随新消息重置。Kafka SDK 仍可成批网络拉取，应用逐次取出记录，避免多取后越过批次边界。
+
+字节限制统计 Key、Value、Headers，不是总内存上限。达到字节边界时，已经多取的至多一条记录单独刷新；它与主批共用十秒期限，并在允许再均衡前完成或返回失败。单条本身超限也不丢弃，按既有解码与异常规则处理；合法批次有界，SDK 接收缓冲和单条异常原值仍占用额外内存。正常消息、重复身份核对和弹幕异常隔离都使用批量事务。该事务成功后才提交涉及分区的位置。具体规则见[可靠性设计](reliability.md#worker-事务与失败分类)。
 
 ## 状态和可观测性
 

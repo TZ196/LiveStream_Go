@@ -5,13 +5,14 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"github.com/redis/go-redis/v9"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
-// ProjectionRepository 负责实时点赞投影；不参与发送前请求登记。
+// ProjectionRepository 持有当前 Redis 与 Topic 身份，负责该代次的计数、榜单与分区进度。
 type ProjectionRepository struct {
 	client  *redis.Client
 	epoch   string
@@ -158,4 +159,14 @@ func (repository *ProjectionRepository) ReadBoard(ctx context.Context, roomID, s
 		snapshot.Top = append(snapshot.Top, RankedUser{UserID: values[i], Count: values[i+1]})
 	}
 	return snapshot, nil
+}
+
+//go:embed lua/advance_isolated.lua
+var advanceIsolatedLua string
+var advanceIsolatedScript = redis.NewScript(leaderboardLua + advanceIsolatedLua)
+
+func (repository *ProjectionRepository) advanceIsolated(ctx context.Context, record ConsumedLike) error {
+	prefix := "ls:v1:projection:" + repository.epoch + ":"
+	return advanceIsolatedScript.Run(ctx, repository.client, []string{prefix + "partition:" + strconv.Itoa(int(record.Partition)), prefix + "identity"},
+		repository.runID, repository.topicID+":"+repository.runID, record.NextOffset).Err()
 }

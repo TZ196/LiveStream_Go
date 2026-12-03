@@ -187,6 +187,57 @@ func LoadShutdownTimeout() (time.Duration, error) {
 	return budget, nil
 }
 
+// WorkerBatch 只约束持久化成员的内存批次；两个业务独立使用同一组参数。
+type WorkerBatch struct {
+	Size     int           // 每批最多收集的消息条数。
+	Wait     time.Duration // 从第一条消息开始计算的凑批等待时间。
+	MaxBytes int           // 每批 Key、Value 和 Headers 的字节上限，不等于进程内存。
+}
+
+// Validate 限制批次规模与等待时间，避免错误配置造成无限缓冲或长期占用分区。
+func (batch WorkerBatch) Validate() error {
+	if batch.Size < 1 || batch.Size > 1000 {
+		return errors.New("LIVESTREAM_WORKER_BATCH_SIZE 须为 1 到 1000 之间的整数")
+	}
+	if batch.Wait <= 0 || batch.Wait > time.Second {
+		return errors.New("LIVESTREAM_WORKER_BATCH_WAIT 须大于零且不超过 1s")
+	}
+	if batch.MaxBytes < 64*1024 || batch.MaxBytes > 16*1024*1024 {
+		return errors.New("LIVESTREAM_WORKER_BATCH_MAX_BYTES 须为 65536 到 16777216 之间的整数")
+	}
+	return nil
+}
+
+// LoadWorkerBatch 读取 Worker 专用配置；API 实时消费不读取或使用这些参数。
+func LoadWorkerBatch() (WorkerBatch, error) {
+	batch := WorkerBatch{Size: 500, Wait: 50 * time.Millisecond, MaxBytes: 1024 * 1024}
+	if value, exists := os.LookupEnv("LIVESTREAM_WORKER_BATCH_SIZE"); exists {
+		size, err := strconv.Atoi(value)
+		if err != nil {
+			return WorkerBatch{}, errors.New("LIVESTREAM_WORKER_BATCH_SIZE 必须是整数")
+		}
+		batch.Size = size
+	}
+	if value, exists := os.LookupEnv("LIVESTREAM_WORKER_BATCH_WAIT"); exists {
+		wait, err := time.ParseDuration(value)
+		if err != nil {
+			return WorkerBatch{}, errors.New("LIVESTREAM_WORKER_BATCH_WAIT 必须是带单位的时长")
+		}
+		batch.Wait = wait
+	}
+	if value, exists := os.LookupEnv("LIVESTREAM_WORKER_BATCH_MAX_BYTES"); exists {
+		maximum, err := strconv.Atoi(value)
+		if err != nil {
+			return WorkerBatch{}, errors.New("LIVESTREAM_WORKER_BATCH_MAX_BYTES 必须是整数字节数")
+		}
+		batch.MaxBytes = maximum
+	}
+	if err := batch.Validate(); err != nil {
+		return WorkerBatch{}, err
+	}
+	return batch, nil
+}
+
 // LoadMySQL 只读取和校验数据库配置，供 API 与独立迁移命令复用。
 func LoadMySQL() (Config, error) {
 	cfg := Default()

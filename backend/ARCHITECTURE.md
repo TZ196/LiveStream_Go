@@ -27,17 +27,17 @@
 ## 点赞：一条请求，两个独立消费组
 
 ```text
-浏览器批量点击 → WS LIKE → Kafka live.events
+浏览器批量点击 → WS LIKE → 登记原始数量 → Kafka live.events
                          ├─ live-realtime → Redis 投影 → 本机连接推送
                          └─ live-persistence → MySQL 事务
 ```
 
-1. 浏览器聚合 500 毫秒内的点击并保留待确认批次。WS 接入解帧，构造稳定的事件编号，然后登记一次在途发布。[客户端](../frontend/src/likes.ts) · [点赞接入](internal/realtime/likes.go) · [事件身份](internal/likes/event.go)
-2. `likes.Service.Submit` 核对房间当前场次，交给启动时创建的同一个 Producer。Broker 确认后，WS 接入层才向客户端入队 ACK。恢复期间先关闭准入、等待已准入调用和 Producer 真实发送排空，再启用已核对的投影。[点赞提交](internal/likes/service.go) · [Producer](internal/likes/kafka_producer.go) · [发布准入](internal/realtime/admission.go)
-3. API 的 `distribution.Likes.deliver` 先确保场次投影就绪，再原子去重计数并同步本场待推送状态。随后本机连接收到总数、个人数或榜单更新。[实时消费](internal/distribution/likes.go) · [Redis 投影](internal/likes/projection.go) · [计数脚本](internal/likes/lua/project_like.lua) · [计数推送](internal/realtime/likes_updates.go) · [榜单](internal/realtime/likes_leaderboard.go)
-4. Worker 独立消费同一事件，在一笔事务中写 `consumer_inbox`、点赞明细和检查点，成功后提交本组 Kafka 位移。[Worker 点赞入口](cmd/worker/likes.go) · [持久化事务](internal/likes/persistence.go)
+1. 浏览器按 500 毫秒收集点击，首次发送后保留原编号和数量。WS 接入层解帧、生成稳定事件编号、登记在途发布。[客户端](../frontend/src/likes.ts) · [点赞接入](internal/realtime/likes.go)
+2. `likes.Service.Submit` 核对当前场次，再固定同一编号的数量，然后交给共用的 Producer。Broker 确认后客户端才收到 ACK。恢复流程等待真实发送排空后再切换投影。[提交服务](internal/likes/service.go) · [请求登记](internal/likes/requests.go) · [准入与排空](internal/realtime/admission.go)
+3. `distribution.Likes.deliver` 核对原版或 Worker 已提交的隔离记录，为正常点赞初始化投影、原子计数并推送更新。[实时消费](internal/distribution/likes.go) · [历史核对](internal/likes/quarantine.go) · [计数脚本](internal/likes/lua/project_like.lua)
+4. Worker 批量核对重放，将正常点赞、已确认的异常与分区检查点放在同一事务，成功后提交 Kafka 位移。[Worker 点赞入口](cmd/worker/likes.go) · [批量事务](internal/likes/persistence_batch.go)
 
-需要理解重复消息、结果未知或 Redis 重建时，再读 [可靠性设计](../docs/design/reliability.md)。
+例如同一编号先登记 3 赞，重发 3 赞只计一次，改发 4 赞会被入口拒绝。要新加 1 赞，用新的请求编号。遇到旧版 Kafka 记录时，实时组先核对 MySQL 原版或该位置的持久化隔离记录。[实时核对](internal/likes/quarantine.go) · [可靠性设计](../docs/design/reliability.md)
 
 ## 弹幕：审核后发布，三条独立消费路径
 
@@ -49,8 +49,8 @@
 ```
 
 1. [realtime/danmaku.go](internal/realtime/danmaku.go) 接收消息，[danmaku/service.go](internal/danmaku/service.go) 按顺序核对原请求、登记限流、审核、冻结事件并发布。审核器由 [danmaku/moderation.go](internal/danmaku/moderation.go) 在启动时加载 [词库](configs/moderation_words.tsv)；命中时不发布 Kafka。
-2. API 启动三个独立任务。健康检查决定能否提交新弹幕。实时组把记录加入本场有界队列、向观众分发后登记处理进度。最近缓存组独立更新 Redis，供最近列表查询。[启动与健康检查](cmd/api/danmaku.go) · [观众实时消费](internal/distribution/danmaku.go) · [场次投递](internal/realtime/danmaku_delivery.go) · [最近缓存消费](internal/danmaku/recent_consumer.go)
-3. Worker 的弹幕组在同一事务中写弹幕和检查点，通过业务表唯一键去重。永久异常交给本组隔离事务。[Worker 弹幕入口](cmd/worker/danmaku.go) · [弹幕事务](internal/danmaku/persistence.go) · [异常隔离](internal/danmaku/failed_events.go)
+2. API 启动三个任务。健康检查决定新弹幕能否提交，实时组向当前场次有界队列分发，最近缓存组独立更新 Redis。[启动与健康检查](cmd/api/danmaku.go) · [观众分发](internal/distribution/danmaku.go) · [最近缓存](internal/danmaku/recent_consumer.go)
+3. Worker 按业务唯一键核对冻结事件，将正常明细、持久隔离和分区检查点在同一批事务内提交。[Worker 弹幕入口](cmd/worker/danmaku.go) · [批量仓储](internal/danmaku/persistence_batch.go)
 4. [httpserver/danmaku.go](internal/httpserver/danmaku.go) 暴露最近缓存与既有 MySQL 历史接口。[frontend/src/danmaku.ts](../frontend/src/danmaku.ts) 在连接后请求最近缓存；[RoomDanmaku.vue](../frontend/src/components/RoomDanmaku.vue) 处理展示和上拉分页。缓存缺失时 [recent_recovery.go](internal/danmaku/recent_recovery.go) 等待持久化屏障，再从现有 MySQL 弹幕表重建；恢复刚完成时屏障后的消费仍可能有延迟。
 
 V2 事件冻结服务端接收时间，供最近缓存及重建使用；V1 仍可读取，但没有可靠的服务端时间，不进入 V2 最近缓存。详细时间、分页及故障边界见 [可靠性设计](../docs/design/reliability.md#最近弹幕旁路缓存)。

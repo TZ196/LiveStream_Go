@@ -38,6 +38,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	batchConfig, err := config.LoadWorkerBatch()
+	if err != nil {
+		return err
+	}
 	likeConfig, err := config.LoadLikes()
 	if err != nil {
 		return err
@@ -51,6 +55,9 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 停止拉取后允许当前批次收尾；进程总退出期限到达时再取消实际处理。
+	processing, stopProcessing := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopProcessing()
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	db, err := database.Open(startup, cfg)
@@ -66,6 +73,8 @@ func run() error {
 	var running atomic.Int32
 	var likeLeftover *likes.ConsumerGroup
 	var danmakuLeftover *danmaku.ConsumerGroup
+	var activeLikes atomic.Pointer[likes.ConsumerGroup]
+	var activeDanmaku atomic.Pointer[danmaku.ConsumerGroup]
 	if likeConfig.Enabled {
 		repository := likes.NewPersistenceRepository(db)
 		workers.Add(1)
@@ -74,7 +83,7 @@ func run() error {
 		go func() {
 			defer workers.Done()
 			defer running.Add(-1)
-			likeLeftover = consumeLikes(ctx, likeConfig, repository, metrics.Consumer)
+			likeLeftover = consumeLikes(ctx, processing, likeConfig, batchConfig, repository, metrics.Consumer, &activeLikes)
 		}()
 	}
 	if danmakuConfig.Enabled {
@@ -85,7 +94,7 @@ func run() error {
 		go func() {
 			defer workers.Done()
 			defer running.Add(-1)
-			danmakuLeftover = consumeDanmaku(ctx, danmakuConfig, repository, metrics)
+			danmakuLeftover = consumeDanmaku(ctx, processing, danmakuConfig, batchConfig, repository, metrics, &activeDanmaku)
 		}()
 	}
 	done := make(chan struct{})
@@ -93,6 +102,9 @@ func run() error {
 	<-ctx.Done()
 	shutdown, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
 	defer cancelShutdown()
+	// 与指标关闭、任务观察、离组共用同一截止时间，不为每条消息重开十秒。
+	stopAtDeadline := context.AfterFunc(shutdown, stopProcessing)
+	defer stopAtDeadline()
 	completed := []string{}
 	var cleanupErr error
 	if err := stopMetrics(shutdown); err != nil {
@@ -114,7 +126,15 @@ func run() error {
 		cleanupErr = errors.Join(cleanupErr, danmakuLeftover.CloseContext(shutdown))
 	}
 	if cleanupErr != nil {
-		slog.Error("shutdown_incomplete", "completed", completed, "remaining_tasks", running.Load(), "shared_dependencies_retained", true, "error", cleanupErr)
+		var pendingLikes, pendingDanmaku int64
+		if group := activeLikes.Load(); group != nil {
+			pendingLikes = group.PendingRecords()
+		}
+		if group := activeDanmaku.Load(); group != nil {
+			pendingDanmaku = group.PendingRecords()
+		}
+		slog.Error("shutdown_incomplete", "completed", completed, "remaining_tasks", running.Load(),
+			"pending_likes", pendingLikes, "pending_danmaku", pendingDanmaku, "shared_dependencies_retained", true, "error", cleanupErr)
 		return cleanupErr
 	}
 	if err := database.Close(db); err != nil {

@@ -20,9 +20,9 @@ func NewService(rooms *room.Service, producer *Producer) *Service {
 	return &Service{rooms: rooms, producer: producer}
 }
 
-// Submit 使用 NewLikeBatch 已经确定的事件身份，在发布前再次核对场次。
+// Submit 在发布前核对当前场次，并用准入时的投影登记这个编号的首次点赞内容。
 // 只有 Broker 确认才返回成功；调用超时仍由调用方持原请求号核对。
-func (s *Service) Submit(ctx context.Context, event LikeEvent) error {
+func (s *Service) Submit(ctx context.Context, event LikeEvent, initializer *ProjectionInitializer) error {
 	roomID, err := strconv.ParseUint(event.RoomID, 10, 64)
 	if err != nil {
 		return fmt.Errorf("读取点赞事件的房间编号: %w", err)
@@ -33,6 +33,9 @@ func (s *Service) Submit(ctx context.Context, event LikeEvent) error {
 	}
 	if strconv.FormatUint(session.ID, 10) != event.SessionID {
 		return errors.New("直播场次已改变")
+	}
+	if err := initializer.BindRequest(ctx, event); err != nil {
+		return err
 	}
 	return s.producer.PublishLike(ctx, event)
 }

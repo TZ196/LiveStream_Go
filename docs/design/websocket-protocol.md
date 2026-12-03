@@ -72,7 +72,7 @@
 }
 ```
 
-当前弹幕与点赞 ACK 均为 accepted_via=kafka；不运行 memory 弹幕备用路径。重复请求返回相同 event_id；没有请求登记时无法保证首次接受时间一致，accepted_at 可以为 null。
+当前弹幕与点赞 ACK 均为 accepted_via=kafka；不运行 memory 弹幕备用路径。重复请求返回相同 event_id；点赞登记只记录请求指纹，点赞 ACK 的 accepted_at 为 null。
 
 Kafka 结果不确定时不向前端发送包含 Kafka 确认丢失细节或 RESULT_UNKNOWN 的消息，也不伪造成功或明确失败；服务端在预算内使用相同事件有界重试，前端未收到 ACK 时保留原请求并按有限重试规则处理，不把后续点击并入旧请求。重试耗尽仍无结果时停止自动重发；后台保留诊断。长期未确认的安全查询或处理机制需在上线前确定，不得假定消息未发生。
 
@@ -87,11 +87,11 @@ Kafka 结果不确定时不向前端发送包含 Kafka 确认丢失细节或 RES
 | RATE_LIMITED、SERVER_BUSY、DEPENDENCY_UNAVAILABLE、RECOVERING | rejected | 按 retry_after_ms 用原请求重试；此响应仅在尚未开始发布时使用 |
 | REQUEST_IN_PROGRESS | pending | 保留原请求，按 retry_after_ms 有限重试；记录缺失时不重造事件 |
 | CONTENT_BLOCKED | rejected | 只给简短审核未通过提示，移除本地拒绝记录；输入框空闲且仍为最后一次提交时恢复草稿，用户修改后主动发送才生成新请求 |
-| REQUEST_CONFLICT | rejected | 原 ID 已用于其他内容/场次，不自动更换 ID |
+| REQUEST_CONFLICT | rejected | 此次提交的内容或场次与原登记冲突。点赞错误另带 action=LIKE，停止重发对应批次，新点击使用新编号 |
 | DANMAKU_UNAVAILABLE | rejected 或 pending | 依 outcome 保留草稿或原请求，稍后核对，不影响点赞 |
 | CAPABILITY_NOT_ENABLED | rejected | 当前阶段隐藏未交付操作 |
 
-outcome 描述当前业务动作的已知结果。不能因本次未执行就宣称原操作从未发生，也不向用户暴露 Kafka 内部 UNKNOWN。弹幕 Redis 原子登记可在发布前拒绝相同 ID 的不同内容；点赞仍保持消费端冲突保护。当前点赞发布失败保持无 ACK；没有顺带补齐点赞 ERROR 帧。
+outcome 描述当前提交的结果。点赞提交在发布前发现同号改数时，只通知发送者。ERROR 顶层带 request_id 和空 event_id，data 含 action=LIKE、code=REQUEST_CONFLICT、outcome=rejected、retryable=false 和提示文字。连接可继续使用。Broker 结果未知或旧请求缺少依据时，客户端继续等待原编号确认。
 
 ## 服务端消息
 
@@ -114,7 +114,7 @@ ROOM_STATE 每个业务单独报告能力。delivery_modes.LIKE/DANMAKU 在启�
 
 点赞状态变化或弹幕能力变化后，共享连接收到新的 ROOM_STATE。projection_generation 为本 API 进程内递增的十进制字符串；前端在同一物理连接拒绝较小 generation，在新连接重新建立比较基线。epoch 改变后清空旧点赞/榜单基线，LIKE_UPDATE 和榜单仅采用当前 epoch。点赞恢复不关闭共享连接；LIKES_UNAVAILABLE 只暂停点赞采集后的发送，不暂停弹幕。
 
-弹幕广播按 event_id 去重。点赞 ACK 只确认发送者对应的批次。LIKE_UPDATE 是全场绝对总数的快照，可以覆盖多个用户的多个批次。快照和 ACK 可以先后独立到达，只有 ACK 能移除待确认批次。
+弹幕广播按 event_id 去重。点赞 ACK 只确认发送者对应的批次。LIKE_UPDATE 是全场绝对总数的快照，可以覆盖多个用户的多个批次。快照和 ACK 可以先后独立到达，accepted ACK 清理已接受的批次，明确的点赞冲突清理本次被拒绝的批次。总数快照不代替任何一个请求的确认。
 
 likes_revision 为同一 projection_epoch 及 session_id 内的单调递增字符串整数，每个首次处理的批次按 count 增加，重复事件保持原值。API 每 200 毫秒向有观众且有变化的场次推送一次最新快照，空闲周期没有消息。客户端在同一场次、同一投影代次只采用较新或相同的版本。
 
@@ -159,7 +159,7 @@ HTTP 与 WebSocket 分别集中封装，页面只使用明确的业务状态。�
 
 同一标签页内按用户、房间和场次聚合点赞。HTTP likes-state 在 Redis 恢复期间也返回当前场次；已确认开放场次后，断线、CHECKING、RECOVERING、BLOCKED 期间继续收集点击，内部保留累计数与待确认记录，页面只给简短连接或恢复提示。服务端权威总数显示在主播头像旁，页面不展示本地待发送、待确认数量。
 
-在线第一下点击开启固定 500 毫秒窗口，到时发送批次。未发送点击以十进制累计数保存，首次发送前才生成 UUIDv7 并冻结数量，保存后调用 send。已尝试发送的批次不再并入新点击，重试沿用 ID、场次、数量。每次连接一轮最多 5 次、ACK 超时 3 秒；建立新物理连接并取得同场次有效 ROOM_STATE 后开启新一轮；同连接能力刷新不会重置重试次数，超过原请求 24 小时则保留记录和未确认提示，不更换 ID 补发。收到 accepted ACK 后清理对应批次，ACK 不代表数据库落盘。
+在线第一下点击开启固定 500 毫秒窗口，到时发送批次。未发送点击以十进制累计数保存，首次发送前才生成 UUIDv7 并冻结数量，保存后调用 send。已尝试发送的批次不再并入新点击，重试沿用 ID、场次、数量。每次连接一轮最多 5 次、ACK 超时 3 秒；建立新物理连接并取得同场次有效 ROOM_STATE 后开启新一轮；同连接能力刷新不会重置重试次数，超过原请求 24 小时则保留记录和未确认提示，不更换 ID 补发。收到 accepted ACK 或属于该批的明确 REQUEST_CONFLICT 后移出待确认队列。ACK 只证明 Broker 接受。
 
 最多保留 100 个冻结待确认批次，窗口满时继续累积未发送计数；计数使用 BigInt 与十进制字符串保存，发出时按 JavaScript 安全整数范围拆分。每 100 毫秒最多发送 10 个批次，并检查 WebSocket bufferedAmount，不将这些保护阈值当作实测容量。
 
