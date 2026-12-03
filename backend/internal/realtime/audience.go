@@ -11,7 +11,8 @@ import (
 )
 
 // 每个有观众的场次拥有独立状态。roomID 不变，closed 关闭后不再复用。
-// 其余状态由 mu 保护，公开榜单的查询缓存另外由 board.mu 保护。
+// mu 保护本场观众与待发快照，board.mu 保护榜单缓存。
+// recent 与 recentOrder 由本场弹幕分发协程独占，在线人数版本和待推送标记由 Manager.presence.mu 保护。
 type audience struct {
 	mu          roomMutex
 	closed      atomic.Bool
@@ -35,7 +36,7 @@ type audience struct {
 	wantedBoard    int64
 	sentBoard      int64
 	lastTop        []BoardRow
-	onlineRevision uint64 // 在线变更由 Manager.presenceMu 保护。
+	onlineRevision uint64 // 在线变更由 Manager.presence.mu 保护。
 	onlineDirty    bool
 }
 
@@ -89,15 +90,15 @@ func newAudience(roomID uint64) *audience {
 
 // lookup 在目录读锁下查找指定直播场次的本机观众状态。
 func (manager *Manager) lookup(sessionID uint64) *audience {
-	manager.mu.RLock()
-	defer manager.mu.RUnlock()
+	manager.audiencesMu.RLock()
+	defer manager.audiencesMu.RUnlock()
 	return manager.audiences[sessionID]
 }
 
 // roomList 复制当前场次目录，供后台任务释放目录锁后逐场处理。
 func (manager *Manager) roomList() map[uint64]*audience {
-	manager.mu.RLock()
-	defer manager.mu.RUnlock()
+	manager.audiencesMu.RLock()
+	defer manager.audiencesMu.RUnlock()
 	return maps.Clone(manager.audiences)
 }
 
@@ -112,11 +113,11 @@ func copyClients(clients map[*connection]struct{}) []*connection {
 
 // 先封闭旧对象，再按指针移除目录项，延迟的清理不能删除同场次的新对象。
 func (manager *Manager) remove(sessionID uint64, view *audience) {
-	manager.mu.Lock()
+	manager.audiencesMu.Lock()
 	if manager.audiences[sessionID] == view {
 		delete(manager.audiences, sessionID)
 	}
-	manager.mu.Unlock()
+	manager.audiencesMu.Unlock()
 }
 
 // 调用方持有 admission，关房、停机和恢复不会在登记途中变更准入。
@@ -125,7 +126,7 @@ func (manager *Manager) register(roomID, sessionID uint64, userID string, client
 	for {
 		view := manager.lookup(sessionID)
 		if view == nil || view.closed.Load() {
-			manager.mu.Lock()
+			manager.audiencesMu.Lock()
 			view = manager.audiences[sessionID]
 			if view == nil || view.closed.Load() {
 				view = newAudience(roomID)
@@ -133,7 +134,7 @@ func (manager *Manager) register(roomID, sessionID uint64, userID string, client
 				manager.dispatchWait.Add(1)
 				go manager.dispatchDanmaku(view)
 			}
-			manager.mu.Unlock()
+			manager.audiencesMu.Unlock()
 		}
 
 		view.mu.Lock()
@@ -175,10 +176,18 @@ func (manager *Manager) removeClient(sessionID uint64, view *audience, userID st
 	}
 }
 
+// DetachRoom 在关房准入区内摘除旧场次，写循环收到退出信号后关闭 Socket。
+func (manager *Manager) DetachRoom(roomID uint64) {
+	if roomID == 0 {
+		return
+	}
+	manager.detachRooms(roomID, "room_closed")
+}
+
 // 摘除期间不嵌套目录锁与房间锁。写循环负责物理断开。
 func (manager *Manager) detachRooms(roomID uint64, reason string) {
-	manager.presenceMu.Lock()
-	defer manager.presenceMu.Unlock()
+	manager.presence.mu.Lock()
+	defer manager.presence.mu.Unlock()
 	for id, view := range manager.roomList() {
 		if roomID != 0 && view.roomID != roomID {
 			continue
@@ -187,8 +196,8 @@ func (manager *Manager) detachRooms(roomID uint64, reason string) {
 		view.stop()
 		clients := copyClients(view.clients)
 		for userID := range view.people {
-			if member := manager.members[userID]; member != nil && member.view == view {
-				delete(manager.members, userID)
+			if member := manager.presence.members[userID]; member != nil && member.view == view {
+				delete(manager.presence.members, userID)
 			}
 		}
 		view.mu.Unlock()
