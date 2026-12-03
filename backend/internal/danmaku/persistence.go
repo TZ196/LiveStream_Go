@@ -5,13 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	mysqlerror "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -53,9 +51,6 @@ func (message Message) Event() Event {
 	return event
 }
 
-// sameEvent 比较两份冻结事件的完整字段，区分幂等重放和内容冲突。
-func sameEvent(first, second Event) bool { return first == second }
-
 // FindRequest 按用户和请求编号查回已落库事件，供超时重试核对接受结果。
 func (repository *Repository) FindRequest(ctx context.Context, user, request string) (Event, bool, error) {
 	var message Message
@@ -67,107 +62,6 @@ func (repository *Repository) FindRequest(ctx context.Context, user, request str
 		return Event{}, false, err
 	}
 	return message.Event(), true, nil
-}
-
-// Persist 在同一事务中保存业务事件和本组位置。重复写必须核对全部冻结字段。
-func (repository *Repository) Persist(ctx context.Context, record Record) error {
-	if record.TopicID == "" || record.NextOffset < 1 {
-		return errors.New("缺少弹幕 Topic 或位置")
-	}
-	event := record.Event
-	createdAt := time.UnixMilli(event.Timestamp).UTC()
-	var receivedAt *time.Time
-	if event.ServerReceivedAt > 0 {
-		value := time.UnixMilli(event.ServerReceivedAt).UTC()
-		receivedAt = &value
-	}
-	// 异常时间可能在 MySQL 驱动发送前就被拒绝，应按坏数据隔离，不能误当成断连。
-	if createdAt.Year() < 1000 || createdAt.Year() > 9999 {
-		return fmt.Errorf("%w: 事件时间超出 MySQL 日期范围", ErrInvalidEvent)
-	}
-	userID, _ := strconv.ParseUint(event.UserID, 10, 64)
-	roomID, _ := strconv.ParseUint(event.RoomID, 10, 64)
-	sessionID, _ := strconv.ParseUint(event.SessionID, 10, 64)
-	// 弹幕明细及对应分区检查点在该事务内一起提交。
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row := Message{
-			EventID:           event.EventID,
-			RequestID:         event.RequestID,
-			RequestHash:       event.RequestHash,
-			UserID:            userID,
-			Username:          event.Payload.Username,
-			RoomID:            roomID,
-			SessionID:         sessionID,
-			Content:           event.Payload.Content,
-			ModerationVersion: event.ModerationVersion,
-			CreatedAt:         createdAt,
-			ServerReceivedAt:  receivedAt,
-		}
-		err := tx.Create(&row).Error
-		if err != nil {
-			var duplicate *mysqlerror.MySQLError
-			if !errors.As(err, &duplicate) || duplicate.Number != 1062 {
-				// 只把明确的数据约束错误判为永久异常；断连、死锁和表结构故障继续重试。
-				if errors.As(err, &duplicate) {
-					switch duplicate.Number {
-					case 1264, 1292, 1366, 1406, 1452, 3819:
-						return fmt.Errorf("%w: %v", ErrInvalidEvent, err)
-					}
-				}
-				return err
-			}
-			var old Message
-			if err := tx.Where("user_id = ? AND request_id = ?", userID, event.RequestID).Take(&old).Error; err != nil {
-				return err
-			}
-			if !sameEvent(old.Event(), event) {
-				return ErrConflict
-			}
-		}
-		return advanceCheckpoint(tx, record.TopicID, record.Partition, record.NextOffset)
-	})
-}
-
-// PersistBatch 正常路径只执行多行明细插入与多分区检查点更新；两者共用一笔事务。
-// 重复键、非法事件等错误保留原类型，由消费者回滚后沿既有单条规则核对或隔离。
-func (repository *Repository) PersistBatch(ctx context.Context, records []Record) error {
-	if len(records) == 0 {
-		return nil
-	}
-	topicID := records[0].TopicID
-	rows := make([]Message, 0, len(records))
-	positions := make(map[int32]int64)
-	for _, record := range records {
-		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
-			return errors.New("弹幕批次消费位置无效或 Topic 身份不一致")
-		}
-		event := record.Event
-		createdAt := time.UnixMilli(event.Timestamp).UTC()
-		if createdAt.Year() < 1000 || createdAt.Year() > 9999 {
-			return fmt.Errorf("%w: 事件时间超出 MySQL 日期范围", ErrInvalidEvent)
-		}
-		userID, userErr := strconv.ParseUint(event.UserID, 10, 64)
-		roomID, roomErr := strconv.ParseUint(event.RoomID, 10, 64)
-		sessionID, sessionErr := strconv.ParseUint(event.SessionID, 10, 64)
-		if userErr != nil || roomErr != nil || sessionErr != nil || userID == 0 || roomID == 0 || sessionID == 0 {
-			return fmt.Errorf("%w: 事件身份编号无效", ErrInvalidEvent)
-		}
-		var receivedAt *time.Time
-		if event.ServerReceivedAt > 0 {
-			value := time.UnixMilli(event.ServerReceivedAt).UTC()
-			receivedAt = &value
-		}
-		rows = append(rows, Message{EventID: event.EventID, RequestID: event.RequestID, RequestHash: event.RequestHash,
-			UserID: userID, Username: event.Payload.Username, RoomID: roomID, SessionID: sessionID,
-			Content: event.Payload.Content, ModerationVersion: event.ModerationVersion, CreatedAt: createdAt, ServerReceivedAt: receivedAt})
-		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
-	}
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.CreateInBatches(&rows, len(rows)).Error; err != nil {
-			return fmt.Errorf("批量写弹幕明细: %w", err)
-		}
-		return advanceCheckpoints(tx, topicID, positions)
-	})
 }
 
 // advanceCheckpoints 在业务事务内批量推进本组分区位置，使用固定分区顺序并禁止回退。
@@ -186,12 +80,6 @@ func advanceCheckpoints(tx *gorm.DB, topicID string, positions map[int32]int64) 
 	query := "INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES " + strings.Join(slots, ",") +
 		" ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))"
 	return tx.Exec(query, values...).Error
-}
-
-// advanceCheckpoint 必须与本条业务写入或异常隔离共用事务。
-func advanceCheckpoint(tx *gorm.DB, topicID string, partition int32, nextOffset int64) error {
-	return tx.Exec(`INSERT INTO worker_checkpoints (consumer_group,topic_id,partition_id,next_offset) VALUES (?,?,?,?)
-        ON DUPLICATE KEY UPDATE next_offset=GREATEST(next_offset,VALUES(next_offset))`, PersistenceGroup, topicID, partition, nextOffset).Error
 }
 
 // ValidateCheckpoint 接受事务领先 Kafka 的正常重复窗口，但拒绝 Kafka 越过数据库或换 Topic。

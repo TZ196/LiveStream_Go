@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/TZ196/LiveStream_Go/backend/internal/config"
-	mysqlerror "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -219,7 +218,7 @@ func (consumer *Consumer) runPersistenceBatch(ctx, processing context.Context, o
 	if err != nil || len(batch.records) == 0 {
 		return err
 	}
-	// 十秒从第一条入批开始计时，凑批、重试、逐条回退和提交都使用剩余时间。
+	// 十秒从第一条入批开始计时，凑批、整批重试和提交都使用剩余时间。
 	batchCtx, cancel := context.WithDeadline(processing, batch.started.Add(10*time.Second))
 	defer cancel()
 	err = consumer.flushPersistenceBatch(batchCtx, batch.records, repository)
@@ -320,24 +319,17 @@ func persistenceRecordBytes(record *kgo.Record) int {
 	return size
 }
 
-// flushPersistenceBatch 正常路径批量写入并一次提交各分区位置，只有明确的数据问题才退回单条。
+// flushPersistenceBatch 只在整个事务提交后确认 Kafka 位移，任何数据库失败均保留全批位移。
 func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.Record, repository *Repository) error {
-	records := make([]Record, 0, len(raw))
-	for _, record := range raw {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		decoded, err := DecodeRecord(record, consumer.topicID)
-		if err != nil {
-			return consumer.persistIndividually(ctx, raw, repository)
-		}
-		records = append(records, decoded)
-	}
 	for attempt := 1; attempt <= 3; attempt++ {
-		err := repository.PersistBatch(ctx, records)
+		result, err := repository.PersistBatch(ctx, consumer.topicID, raw, attempt)
 		if err == nil {
-			for _, record := range records {
+			for _, record := range result.persisted {
 				consumer.observePersisted(record)
+			}
+			for _, row := range result.quarantined {
+				consumer.observeFailure("quarantined")
+				slog.Warn("danmaku_record_quarantined", "group", consumer.group, "topic_id", consumer.topicID, "partition", row.PartitionID, "offset", row.RecordOffset, "error_code", row.ErrorCode, "attempts", row.Attempts)
 			}
 			// CommitRecords 按 Topic/分区取批内最高已完成位置，不使用整批最后一条代替全部分区。
 			if err := consumer.client.CommitRecords(ctx, raw...); err != nil {
@@ -352,11 +344,12 @@ func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.
 		if errors.Is(err, ErrBlocked) {
 			return err
 		}
-		if persistenceNeedsSingle(err) {
-			return consumer.persistIndividually(ctx, raw, repository)
-		}
 		if attempt == 3 {
-			consumer.observeFailure("dependency_failed")
+			if errors.Is(err, errQuarantineWrite) {
+				consumer.observeFailure("quarantine_failed")
+			} else {
+				consumer.observeFailure("dependency_failed")
+			}
 			return fmt.Errorf("弹幕批量写库重试耗尽，保留未完成位移: %w", err)
 		}
 		consumer.observeFailure("retry")
@@ -369,45 +362,6 @@ func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.
 		}
 	}
 	return errors.New("弹幕批次未完成")
-}
-
-// persistenceNeedsSingle 只对重复键和明确数据约束错误拆批，断连、死锁或表结构故障不拆成大量请求。
-func persistenceNeedsSingle(err error) bool {
-	if errors.Is(err, ErrInvalidEvent) || errors.Is(err, ErrConflict) {
-		return true
-	}
-	var failure *mysqlerror.MySQLError
-	if !errors.As(err, &failure) {
-		return false
-	}
-	switch failure.Number {
-	case 1062, 1264, 1292, 1366, 1406, 1452, 3819:
-		return true
-	default:
-		return false
-	}
-}
-
-// persistIndividually 沿用现有三次尝试和可靠隔离规则，所有消息共用批次剩余时间。
-func (consumer *Consumer) persistIndividually(ctx context.Context, raw []*kgo.Record, repository *Repository) error {
-	// 只有真实明细事务成功才记录落库延迟，被隔离的坏消息不计入正常持久化样本。
-	process := func(ctx context.Context, record Record) error {
-		if err := repository.Persist(ctx, record); err != nil {
-			return err
-		}
-		consumer.observePersisted(record)
-		return nil
-	}
-	for _, record := range raw {
-		if err := consumer.processRecord(ctx, record, process, repository.Quarantine); err != nil {
-			return err
-		}
-		if err := consumer.client.CommitRecords(ctx, record); err != nil {
-			return fmt.Errorf("回退处理提交弹幕位移: %w", err)
-		}
-		consumer.buffered.Add(-1)
-	}
-	return nil
 }
 
 // observePersisted 保留每条事件的生产至落库延迟口径，不把一整批误计成一条事件。

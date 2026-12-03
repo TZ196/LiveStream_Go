@@ -218,7 +218,7 @@ API 持有真实 WebSocket，处理准入、发布及实时分发。Worker 独�
 - 独立订阅
 - 端到端观察点
 
-**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L202) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence.go#L71)
+**问题来源：** [弹幕发布确认](../backend/internal/danmaku/service.go#L202) · [广播与缓存组](../backend/cmd/api/danmaku.go) · [Worker 落库](../backend/internal/danmaku/persistence_batch.go)
 
 **考察目的：** 看候选人能否给成功定义边界，并解释三个不同时间点。
 
@@ -543,7 +543,7 @@ Goroutine 是 Go 调度的执行单元，M 是系统线程，P 提供执行 Go �
 - InnoDB 事务
 - 等待与超时
 
-**问题来源：** [MySQL 打开与参数](../backend/internal/database/mysql.go) · [弹幕持久化事务](../backend/internal/danmaku/persistence.go) · [Go 连接池说明](https://go.dev/doc/database/manage-connections)
+**问题来源：** [MySQL 打开与参数](../backend/internal/database/mysql.go) · [弹幕持久化事务](../backend/internal/danmaku/persistence_batch.go) · [Go 连接池说明](https://go.dev/doc/database/manage-connections)
 
 **考察目的：** 识别把 ORM、数据库连接与事务混成一个概念的问题。
 
@@ -1822,8 +1822,8 @@ Worker 在一个数据库事务内完成幂等核对、业务写入和分区检�
 
 1. 从持久化记录核对相同业务身份与内容，确认已处理便继续维护进度。冲突要单独处置。
 2. 若进程在两步之间退出，组会从更高位置开始，数据库可能永久缺这条，自动重放的安全条件被破坏。
-3. 消费循环禁用自动提交，一次取一条处理，用 BlockRebalanceOnPoll 把本次处理与提交放在受控区间，再 AllowRebalance。单条操作要有截止时间。
-4. 只能提交连续成功的前缀，不能越过慢记录或失败记录。还要让撤销分区时停止新任务并协调在途事务。当前逐条路径更易验证。
+3. Worker 禁用自动提交，以 BlockRebalanceOnPoll 保护收集、事务写入及 Kafka 提交。处理完本轮已取记录后才 AllowRebalance，整批共用从首条开始的期限。
+4. 只能提交连续成功的前缀，不能越过慢记录或失败记录。还要让撤销分区时停止新任务并协调在途事务。当前每个 Worker 成员串行提交批次。
 
 </details>
 
@@ -2315,7 +2315,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 - 批量事务
 - 反压与公平
 
-**问题来源：** [逐条持久化路径](../backend/internal/danmaku/persistence.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L113) · [部署约束](../deployments/docker/compose.yaml)
+**问题来源：** [批量持久化路径](../backend/internal/danmaku/persistence_batch.go) · [消费预算](../backend/internal/danmaku/kafka_consumer.go) · [登记限流](../backend/internal/danmaku/lua/begin_request.lua) · [登记保留期](../backend/internal/danmaku/requests.go#L113) · [部署约束](../deployments/docker/compose.yaml)
 
 **考察目的：** 考察面对量级题时，能否提出有数据口径的扩展步骤。
 
@@ -2334,7 +2334,7 @@ Redis 可以登记当前连接在哪个节点，但套接字、在线集合和�
 一分钟一百万条平均约每秒 1.67 万条，还要问峰值、热房分布、文本大小以及完成时限。Kafka 可缓冲生产与持久化的速率差，需要给积压规定可恢复的上限。当前弹幕新请求台账上限为 100,000，条目按请求时间加 25 小时到期。新编号达到上限会被拒绝，因此单靠 Kafka 无法接下题设流量。
 
 1. 估算单位时间净积压、消息字节量、保留期和追平窗口。持续流量超过处理率必须增加处理能力或限制新输入。如果改成一秒内到齐，则按每秒一百万个入口请求重新估算。
-2. 设计分区内小批次事务，批量写唯一事件与连续检查点，限制条数、字节数和最长等待。失败批次拆分定位坏记录，重放仍检查身份与内容。
+2. 当前 Worker 按条数、字节数和等待时间收集批次。批内核对重复身份，可定位的永久异常与正常弹幕、各分区检查点一起提交，数据库故障整批重试。
 3. 弹幕新登记还会查 SQL 历史、走审核和 Redis，热门房间广播成本取决于观众数。应用入口、Broker、MySQL、Redis 与出口带宽要分别测。
 4. 可设计每房公平配额、按积压年龄分级准入并提示稍后再试，预留消费与管理流量。当前已有用户房间限频，按热点自动降载尚待实现。
 

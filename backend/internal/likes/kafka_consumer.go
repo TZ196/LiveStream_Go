@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/TZ196/LiveStream_Go/backend/internal/config"
-	mysqlerror "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -162,7 +161,7 @@ func (consumer *Consumer) runPersistenceBatch(ctx, processing context.Context, o
 	if err != nil || len(batch.records) == 0 {
 		return err
 	}
-	// 十秒从第一条入批开始计时，凑批、重试、逐条回退和提交都使用剩余时间。
+	// 十秒从第一条入批开始计时，凑批、整批重试和提交都使用剩余时间。
 	batchCtx, cancel := context.WithDeadline(processing, batch.started.Add(10*time.Second))
 	defer cancel()
 	err = consumer.flushPersistenceBatch(batchCtx, batch.records, repository)
@@ -263,7 +262,7 @@ func persistenceRecordBytes(record *kgo.Record) int {
 	return size
 }
 
-// flushPersistenceBatch 正常路径批量写入并一次提交各分区位置，只有明确的数据问题才退回单条。
+// flushPersistenceBatch 先校验整批，再写入并一次提交各分区位置。
 func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.Record, repository *PersistenceRepository) error {
 	records := make([]ConsumedLike, 0, len(raw))
 	for _, record := range raw {
@@ -272,7 +271,7 @@ func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.
 		}
 		decoded, err := DecodeLikeRecord(record, consumer.topicID)
 		if err != nil {
-			return consumer.persistIndividually(ctx, raw, repository)
+			return fmt.Errorf("%w: 点赞格式无效，分区 %d 位移 %d: %v", ErrRecoveryBlocked, record.Partition, record.Offset, err)
 		}
 		records = append(records, decoded)
 	}
@@ -289,8 +288,8 @@ func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if persistenceNeedsSingle(err) {
-			return consumer.persistIndividually(ctx, raw, repository)
+		if errors.Is(err, ErrRecoveryBlocked) {
+			return err
 		}
 		if attempt == 3 {
 			return fmt.Errorf("点赞批量写库重试耗尽，保留未完成位移: %w", err)
@@ -304,41 +303,6 @@ func (consumer *Consumer) flushPersistenceBatch(ctx context.Context, raw []*kgo.
 		}
 	}
 	return errors.New("点赞批次未完成")
-}
-
-// persistenceNeedsSingle 只对重复键和明确数据约束错误拆批，断连、死锁或表结构故障不拆成大量请求。
-func persistenceNeedsSingle(err error) bool {
-	var failure *mysqlerror.MySQLError
-	if !errors.As(err, &failure) {
-		return false
-	}
-	switch failure.Number {
-	case 1062, 1264, 1292, 1366, 1406, 1452, 3819:
-		return true
-	default:
-		return false
-	}
-}
-
-// persistIndividually 按原顺序核对重复和冲突，每完成一条才提交该条位置，不越过失败记录。
-func (consumer *Consumer) persistIndividually(ctx context.Context, raw []*kgo.Record, repository *PersistenceRepository) error {
-	for _, record := range raw {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		decoded, err := DecodeLikeRecord(record, consumer.topicID)
-		if err != nil {
-			return fmt.Errorf("%w: Kafka 事件无效: %v", ErrRecoveryBlocked, err)
-		}
-		if err := repository.PersistLike(ctx, decoded); err != nil {
-			return err
-		}
-		if err := consumer.client.CommitRecords(ctx, record); err != nil {
-			return fmt.Errorf("回退处理提交点赞位移: %w", err)
-		}
-		consumer.buffered.Add(-1)
-	}
-	return nil
 }
 
 // Close 供独立维护任务做短预算收尾；常驻进程统一使用 CloseContext。

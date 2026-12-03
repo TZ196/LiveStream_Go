@@ -210,7 +210,7 @@ func (batch WorkerBatch) Validate() error {
 
 // LoadWorkerBatch 读取 Worker 专用配置；API 实时消费不读取或使用这些参数。
 func LoadWorkerBatch() (WorkerBatch, error) {
-	batch := WorkerBatch{Size: 50, Wait: 50 * time.Millisecond, MaxBytes: 1024 * 1024}
+	batch := WorkerBatch{Size: 500, Wait: 50 * time.Millisecond, MaxBytes: 1024 * 1024}
 	if value, exists := os.LookupEnv("LIVESTREAM_WORKER_BATCH_SIZE"); exists {
 		size, err := strconv.Atoi(value)
 		if err != nil {

@@ -50,30 +50,55 @@ type FailedEvent struct {
 // TableName 指定持久隔离记录使用 failed_events 表。
 func (FailedEvent) TableName() string { return "failed_events" }
 
-// Quarantine 在可靠隔离后才允许消费循环提交。只有 Worker 组推进数据库检查点。
-// 两个消费组分别登记，避免一个组的隔离状态覆盖另一个组的处理结果。
+// Quarantine 保存实时组的单个异常。Worker 在自己的批量事务中写异常和检查点。
 func (repository *Repository) Quarantine(ctx context.Context, failed FailedRecord) error {
+	if failed.Group != RealtimeGroup {
+		return errors.New("实时隔离入口只接受弹幕实时组")
+	}
+	row, err := newFailedEvent(failed)
+	if err != nil {
+		return err
+	}
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			return err
+		}
+		var existing FailedEvent
+		err := tx.Where("consumer_group = ? AND topic_id = ? AND partition_id = ? AND record_offset = ?",
+			row.ConsumerGroup, row.TopicID, row.PartitionID, row.RecordOffset).Take(&existing).Error
+		if err != nil {
+			return err
+		}
+		if !existing.matchesRaw(failed.Raw) {
+			return ErrBlocked
+		}
+		return nil
+	})
+}
+
+// validSource 校验 Kafka 给出的位置，坏正文可以隔离，来源不明不能推进位移。
+func validSource(raw *kgo.Record) bool {
+	return raw != nil && raw.Topic == Topic && raw.Partition >= 0 && raw.Partition < 16 && raw.Offset >= 0 && raw.Offset < 1<<63-1
+}
+
+func validTopicID(id string) bool {
+	topic, err := uuid.Parse(id)
+	return err == nil && topic != uuid.Nil && topic.String() == id
+}
+
+func newFailedEvent(failed FailedRecord) (FailedEvent, error) {
 	raw := failed.Raw
-	if raw == nil {
-		return errors.New("缺少弹幕异常记录")
-	}
-	invalidPartition := raw.Partition < 0 || raw.Partition >= 16
-	invalidOffset := raw.Offset < 0 || raw.Offset == 1<<63-1
-	if raw.Topic != Topic || invalidPartition || invalidOffset {
-		return errors.New("缺少有效的弹幕异常来源位置")
-	}
-	topic, err := uuid.Parse(failed.TopicID)
-	if err != nil || topic.String() != failed.TopicID || topic == uuid.Nil {
-		return errors.New("异常来源缺少有效的 Topic 身份")
+	if !validSource(raw) || !validTopicID(failed.TopicID) {
+		return FailedEvent{}, errors.New("弹幕异常来源位置或 Topic 身份无效")
 	}
 	if failed.Group != RealtimeGroup && failed.Group != PersistenceGroup {
-		return errors.New("弹幕异常消费组无效")
+		return FailedEvent{}, errors.New("弹幕异常消费组无效")
 	}
 	if failed.Cause == nil || failed.Attempts < 1 || failed.Attempts > 3 {
-		return errors.New("异常来源的原因或尝试次数无效")
+		return FailedEvent{}, errors.New("异常原因或尝试次数无效")
 	}
 	if failed.Code != "INVALID_EVENT" && failed.Code != "EVENT_CONFLICT" {
-		return errors.New("只有确定的永久事件错误可以隔离")
+		return FailedEvent{}, errors.New("只有确定的永久事件错误可以隔离")
 	}
 	keyHash := sha256.Sum256(raw.Key)
 	payloadHash := sha256.Sum256(raw.Value)
@@ -98,31 +123,16 @@ func (repository *Repository) Quarantine(ctx context.Context, failed FailedRecor
 		Attempts:      failed.Attempts,
 		Status:        "OPEN",
 	}
-	// 隔离记录与持久化组检查点在这次事务内共同保存。
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 重放不能覆盖原始内容或人工处置结果，也不能使用 INSERT IGNORE 吞掉其他 SQL 错误。
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-			return err
-		}
-		var existing FailedEvent
-		query := tx.Where(
-			"consumer_group = ? AND topic_id = ? AND partition_id = ? AND record_offset = ?",
-			row.ConsumerGroup, row.TopicID, row.PartitionID, row.RecordOffset,
-		)
-		if err := query.Take(&existing).Error; err != nil {
-			return err
-		}
-		sameHashes := existing.KeyHash == row.KeyHash && existing.PayloadHash == row.PayloadHash
-		sameSizes := existing.KeyBytes == row.KeyBytes && existing.PayloadBytes == row.PayloadBytes
-		sameRaw := bytes.Equal(existing.RawKey, row.RawKey) && bytes.Equal(existing.RawPayload, row.RawPayload)
-		if !sameHashes || !sameSizes || !sameRaw {
-			return ErrBlocked
-		}
-		if failed.Group == PersistenceGroup {
-			return advanceCheckpoint(tx, failed.TopicID, raw.Partition, raw.Offset+1)
-		}
-		return nil
-	})
+	return row, nil
+}
+
+// matchesRaw 核对同一 Kafka 位置的不可变原文，保留首次隔离详情和人工处理状态。
+func (row FailedEvent) matchesRaw(raw *kgo.Record) bool {
+	keyHash := sha256.Sum256(raw.Key)
+	payloadHash := sha256.Sum256(raw.Value)
+	return row.KeyBytes == uint64(len(raw.Key)) && row.PayloadBytes == uint64(len(raw.Value)) &&
+		row.KeyHash == hex.EncodeToString(keyHash[:]) && row.PayloadHash == hex.EncodeToString(payloadHash[:]) &&
+		bytes.Equal(row.RawKey, raw.Key[:min(len(raw.Key), 64*1024)]) && bytes.Equal(row.RawPayload, raw.Value[:min(len(raw.Value), 64*1024)])
 }
 
 // retainRaw 对异常输入也限制存储量；超长值另存原长度和完整哈希，不伪称保留了完整正文。

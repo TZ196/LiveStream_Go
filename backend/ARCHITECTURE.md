@@ -50,7 +50,7 @@
 
 1. [realtime/danmaku.go](internal/realtime/danmaku.go) 接收消息，[danmaku/service.go](internal/danmaku/service.go) 按顺序核对原请求、登记限流、审核、冻结事件并发布。审核器由 [danmaku/moderation.go](internal/danmaku/moderation.go) 在启动时加载 [词库](configs/moderation_words.tsv)；命中时不发布 Kafka。
 2. [cmd/api/danmaku.go](cmd/api/danmaku.go) 启动实时组和最近缓存组。[realtime/danmaku_delivery.go](internal/realtime/danmaku_delivery.go) 使用每场有界队列串行分发；[danmaku/recent.go](internal/danmaku/recent.go) 维护每场 Redis ZSET，最近查询每页最多 20 条。
-3. [cmd/worker/main.go](cmd/worker/main.go) 调用 [danmaku/persistence.go](internal/danmaku/persistence.go)，将弹幕及检查点放在同一事务；弹幕依靠业务表唯一键去重，不使用点赞的 `consumer_inbox`。[failed_events.go](internal/danmaku/failed_events.go) 处理可隔离的永久异常。
+3. [cmd/worker/main.go](cmd/worker/main.go) 调用[弹幕批量仓储](internal/danmaku/persistence_batch.go)，将正常弹幕、异常隔离记录及各分区检查点放在同一事务；弹幕依靠业务表唯一键去重，不使用点赞的 `consumer_inbox`。[failed_events.go](internal/danmaku/failed_events.go) 处理可隔离的永久异常。
 4. [httpserver/danmaku.go](internal/httpserver/danmaku.go) 暴露最近缓存与既有 MySQL 历史接口。[frontend/src/danmaku.ts](../frontend/src/danmaku.ts) 在连接后请求最近缓存；[RoomDanmaku.vue](../frontend/src/components/RoomDanmaku.vue) 处理展示和上拉分页。缓存缺失时 [recent_recovery.go](internal/danmaku/recent_recovery.go) 等待持久化屏障，再从现有 MySQL 弹幕表重建；恢复刚完成时屏障后的消费仍可能有延迟。
 
 V2 事件冻结服务端接收时间，供最近缓存及重建使用；V1 仍可读取，但没有可靠的服务端时间，不进入 V2 最近缓存。详细时间、分页及故障边界见 [可靠性设计](../docs/design/reliability.md#最近弹幕旁路缓存)。

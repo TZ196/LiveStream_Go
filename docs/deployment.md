@@ -81,7 +81,7 @@ Go 程序只读取环境变量与参数，不自动加载 `.env`。支持参数�
 | LIVESTREAM_HTTP_ADDR | -addr | 127.0.0.1:8080；主机和端口，端口 1–65535 |
 | LIVESTREAM_LOG_LEVEL | -log-level | info；debug、info、warn、error，不区分大小写 |
 | LIVESTREAM_SHUTDOWN_TIMEOUT | -shutdown-timeout | 30s；带单位的正时长 |
-| LIVESTREAM_WORKER_BATCH_SIZE | 无 | 仅 Worker；默认 50，范围 1–1000，每成员独立批次 |
+| LIVESTREAM_WORKER_BATCH_SIZE | 无 | 仅 Worker；默认 500，范围 1–1000，每成员独立批次 |
 | LIVESTREAM_WORKER_BATCH_WAIT | 无 | 仅 Worker；默认 50ms，大于零且不超过 1s，从首条入批计时 |
 | LIVESTREAM_WORKER_BATCH_MAX_BYTES | 无 | 仅 Worker；默认 1048576，范围 65536–16777216，消息内容字节 |
 | LIVESTREAM_JWT_SECRET | 无 | 无默认值；API 必填，至少 32 随机字节的 Base64 编码 |
@@ -93,7 +93,9 @@ Go 程序只读取环境变量与参数，不自动加载 `.env`。支持参数�
 
 GORM 创建底层连接池，DB() 只取得同一池用于配置、检查和关闭。池最多 10 条连接、10 条空闲连接，连接复用最长 3 分钟；会话及 DATETIME 解析使用 UTC。建连、读写超时分别为 5 秒，API 启动检查共用 5 秒预算，就绪检查预算为 1 秒。禁用初始化自动 Ping 和自动版本探测，显式 PingContext，查询通过 WithContext 传递取消。以上均为保护参数，不是实测容量。
 
-`go run ./cmd/worker` 启动后，点赞、弹幕持久化成员分别按数量、首条等待或字节条件刷新批次。已有本地 `.env` 未配置上述新项时使用默认值；程序不会自动修改 `.env`。业务写入、数据库检查点在一笔事务完成后才提交 Kafka 位置；重复或明确坏数据回退原逐条规则。参数只改变持久化，API 广播继续独立消费。批次十秒预算与进程剩余退出时间同时约束在途任务，不扩大数据库连接池或修改持久化配置来换取吞吐。
+运行 `go run ./cmd/worker` 后，每个持久化成员在收满 500 条、首条等到 50 毫秒或达到 1 MiB 时刷新批次。若已有部署显式配置 `LIVESTREAM_WORKER_BATCH_SIZE=50`，将该值改为 `500` 或移除覆盖，并重启 Worker 才会采用新上限。失败分类、整批重试和 Kafka 提交边界见[可靠性设计](design/reliability.md#worker-事务与失败分类)。
+
+项目的 Compose 使用 MySQL 8.4.13，没有显式覆盖 `innodb_buffer_pool_size`。用 `SELECT @@GLOBAL.innodb_buffer_pool_size / 1048576 AS pool_mib;` 可查实际运行值。本轮同配置隔离实例返回 128 MiB。[本轮实测](verification/reports/worker-batch-persistence.md)
 
 迁移建连预算为 5 秒，之后迁移阶段共用 30 秒预算；单次读写仍受 5 秒限制。迁移命名锁零等待，被占用立即失败；释放锁使用独立 2 秒预算。SIGINT/SIGTERM 可取消等待，但已发出的 DDL 可能已经生效，应核对结构后修复。API 关闭 HTTP 后再关闭连接池。
 

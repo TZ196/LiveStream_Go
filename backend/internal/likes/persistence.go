@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"gorm.io/gorm"
@@ -25,86 +24,91 @@ func NewPersistenceRepository(db *gorm.DB) *PersistenceRepository {
 	return &PersistenceRepository{db: db}
 }
 
-// PersistLike 在同一事务写入去重记录、点赞事件和下一条位移。
-// 重复事件必须与先前内容一致；发生冲突或任何数据库错误时回滚且不能提交 Kafka 位移。
-func (repository *PersistenceRepository) PersistLike(ctx context.Context, record ConsumedLike) error {
-	if record.TopicID == "" {
-		return errors.New("缺少 Kafka topic 身份")
-	}
-	event := record.Event
-	// 幂等收件记录、点赞明细和分区检查点在一个事务内提交。
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		sql := `INSERT INTO consumer_inbox (event_id, request_id, request_hash, event_type, user_id, room_id, session_id, event_time, event_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-		result := tx.Exec(sql, event.EventID, event.RequestID, event.RequestHash, event.EventType, event.UserID, event.RoomID, event.SessionID, time.UnixMilli(event.Timestamp).UTC(), string(record.RawJSON))
-		if result.Error != nil {
-			var mysqlErr *mysql.MySQLError
-			if !errors.As(result.Error, &mysqlErr) || mysqlErr.Number != 1062 {
-				return result.Error
-			}
-			// existing 接收已保存事件的身份字段，确认唯一键冲突是否为同内容重放。
-			var existing struct {
-				EventID     string
-				RequestID   string
-				RequestHash string
-				EventType   string
-				UserID      uint64
-				RoomID      uint64
-				SessionID   uint64
-			}
-			err := tx.Table("consumer_inbox").Where("event_id = ?", event.EventID).Take(&existing).Error
-			if err != nil {
-				return fmt.Errorf("读取重复事件失败: %w", err)
-			}
-			if existing.EventID != event.EventID || existing.RequestID != event.RequestID || existing.RequestHash != event.RequestHash || existing.EventType != event.EventType || strconv.FormatUint(existing.UserID, 10) != event.UserID || strconv.FormatUint(existing.RoomID, 10) != event.RoomID || strconv.FormatUint(existing.SessionID, 10) != event.SessionID {
-				return errors.New("相同事件 ID 的内容发生冲突")
-			}
-		} else {
-			sql = `INSERT INTO interaction_events (event_id, room_id, session_id, user_id, event_type, created_at, click_count) VALUES (?, ?, ?, ?, ?, ?, ?)`
-			if err := tx.Exec(sql, event.EventID, event.RoomID, event.SessionID, event.UserID, event.EventType, time.UnixMilli(event.Timestamp).UTC(), event.ClickCount()).Error; err != nil {
-				return err
-			}
-		}
-		sql = `INSERT INTO worker_checkpoints (consumer_group, topic_id, partition_id, next_offset) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE next_offset = GREATEST(next_offset, VALUES(next_offset))`
-		return tx.Exec(sql, "live-persistence", record.TopicID, record.Partition, record.NextOffset).Error
-	})
+// likeIdentity 只比较会影响业务效果的冻结字段。旧版单赞与新版 count=1 共享指纹。
+type likeIdentity struct {
+	EventID, RequestID, RequestHash, EventType string
+	UserID, RoomID, SessionID                  string
 }
 
-// PersistLikeBatch 使用多行 INSERT 保存完整批次；任何错误都回滚 Inbox、明细和检查点。
-// 唯一键重复交给消费层回退到原 PersistLike，不能在这里忽略冲突后推进整批位置。
+// PersistLikeBatch 在一个事务里核对重复、写新增明细，并推进本批涉及的所有分区。
 func (repository *PersistenceRepository) PersistLikeBatch(ctx context.Context, records []ConsumedLike) error {
 	if len(records) == 0 {
 		return nil
 	}
 	topicID := records[0].TopicID
+	positions := make(map[int32]int64)
+	eventIDs := make([]string, 0, len(records))
+	requests := make([][]any, 0, len(records))
+	for _, record := range records {
+		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
+			return fmt.Errorf("%w: 点赞批次消费位置或 Topic 身份无效", ErrRecoveryBlocked)
+		}
+		eventIDs = append(eventIDs, record.Event.EventID)
+		requests = append(requests, []any{record.Event.UserID, record.Event.RequestID})
+		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
+	}
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var saved []likeIdentity
+		err := tx.Table("consumer_inbox").Select("event_id,request_id,request_hash,event_type,user_id,room_id,session_id").
+			Where("event_id IN ? OR (user_id,request_id) IN ?", eventIDs, requests).Find(&saved).Error
+		if err != nil {
+			return err
+		}
+		byEvent := make(map[string]likeIdentity, len(saved))
+		byRequest := make(map[[2]string]likeIdentity, len(saved))
+		for _, row := range saved {
+			byEvent[row.EventID] = row
+			byRequest[[2]string{row.UserID, row.RequestID}] = row
+		}
+		fresh := make([]ConsumedLike, 0, len(records))
+		for _, record := range records {
+			e := record.Event
+			id := likeIdentity{EventID: e.EventID, RequestID: e.RequestID, RequestHash: e.RequestHash, EventType: e.EventType,
+				UserID: e.UserID, RoomID: e.RoomID, SessionID: e.SessionID}
+			key := [2]string{e.UserID, e.RequestID}
+			oldEvent, hasEvent := byEvent[e.EventID]
+			oldRequest, hasRequest := byRequest[key]
+			if hasEvent || hasRequest {
+				if oldEvent != id || oldRequest != id {
+					return fmt.Errorf("%w: 点赞身份冲突，分区 %d 位移 %d", ErrRecoveryBlocked, record.Partition, record.NextOffset-1)
+				}
+				continue
+			}
+			byEvent[e.EventID], byRequest[key] = id, id
+			fresh = append(fresh, record)
+		}
+		if len(fresh) > 0 {
+			if err := insertLikes(tx, fresh); err != nil {
+				return err
+			}
+		}
+		return advanceLikeCheckpoints(tx, topicID, positions)
+	})
+}
+
+// insertLikes 对新增事件各执行一次多行 INSERT。并发唯一键竞争会回滚整个事务，重试时重新核对。
+func insertLikes(tx *gorm.DB, records []ConsumedLike) error {
 	inboxSlots := make([]string, 0, len(records))
 	eventSlots := make([]string, 0, len(records))
 	inboxValues := make([]any, 0, len(records)*9)
 	eventValues := make([]any, 0, len(records)*7)
-	positions := make(map[int32]int64)
 	for _, record := range records {
-		if topicID == "" || record.TopicID != topicID || record.Partition < 0 || record.Partition >= 16 || record.NextOffset < 1 {
-			return errors.New("点赞批次消费位置无效或 Topic 身份不一致")
-		}
 		event := record.Event
+		at := time.UnixMilli(event.Timestamp).UTC()
 		inboxSlots = append(inboxSlots, "(?,?,?,?,?,?,?,?,?)")
-		inboxValues = append(inboxValues, event.EventID, event.RequestID, event.RequestHash, event.EventType,
-			event.UserID, event.RoomID, event.SessionID, time.UnixMilli(event.Timestamp).UTC(), string(record.RawJSON))
+		inboxValues = append(inboxValues, event.EventID, event.RequestID, event.RequestHash, event.EventType, event.UserID, event.RoomID, event.SessionID, at, string(record.RawJSON))
 		eventSlots = append(eventSlots, "(?,?,?,?,?,?,?)")
-		eventValues = append(eventValues, event.EventID, event.RoomID, event.SessionID, event.UserID,
-			event.EventType, time.UnixMilli(event.Timestamp).UTC(), event.ClickCount())
-		positions[record.Partition] = max(positions[record.Partition], record.NextOffset)
+		eventValues = append(eventValues, event.EventID, event.RoomID, event.SessionID, event.UserID, event.EventType, at, event.ClickCount())
 	}
-	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		inboxSQL := "INSERT INTO consumer_inbox (event_id,request_id,request_hash,event_type,user_id,room_id,session_id,event_time,event_json) VALUES " + strings.Join(inboxSlots, ",")
-		if err := tx.Exec(inboxSQL, inboxValues...).Error; err != nil {
-			return fmt.Errorf("批量写点赞去重记录: %w", err)
-		}
-		eventSQL := "INSERT INTO interaction_events (event_id,room_id,session_id,user_id,event_type,created_at,click_count) VALUES " + strings.Join(eventSlots, ",")
-		if err := tx.Exec(eventSQL, eventValues...).Error; err != nil {
-			return fmt.Errorf("批量写点赞明细: %w", err)
-		}
-		return advanceLikeCheckpoints(tx, topicID, positions)
-	})
+	inboxSQL := "INSERT INTO consumer_inbox (event_id,request_id,request_hash,event_type,user_id,room_id,session_id,event_time,event_json) VALUES " + strings.Join(inboxSlots, ",")
+	if err := tx.Exec(inboxSQL, inboxValues...).Error; err != nil {
+		return fmt.Errorf("批量写点赞去重记录: %w", err)
+	}
+	eventSQL := "INSERT INTO interaction_events (event_id,room_id,session_id,user_id,event_type,created_at,click_count) VALUES " + strings.Join(eventSlots, ",")
+	if err := tx.Exec(eventSQL, eventValues...).Error; err != nil {
+		return fmt.Errorf("批量写点赞明细: %w", err)
+	}
+	return nil
 }
 
 // advanceLikeCheckpoints 在业务事务内一次推进各分区位置；固定分区顺序减少锁顺序冲突。
