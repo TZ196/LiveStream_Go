@@ -24,7 +24,7 @@ live-realtime 在持有 RoomHub 的 API Server 内运行，负责实时事件去
 
 ## 模块责任
 
-WebSocket Gateway、RoomHub 和消息处理是逻辑职责，不是已经部署的独立网关或微服务。当前 Hertz 路由和 adaptor 在同一个 API 进程接收 HTTP/WS；共享 realtime.Manager 由 API main 创建并最后关闭，握手与 readMessages 分派两项业务；audience/delivery 负责连接维护及入队，likes.Producer 负责发送，cmd/api/likes.go 的 processLike 协调消费。
+API 内的 Hertz 和 adaptor 接收 HTTP/WS。共享 `realtime.Manager` 负责握手、连接和场次。`likes.Service` 与 `danmaku.Service` 负责提交。API 的 `distribution` 包消费两类实时事件，将结果交给持有本场连接的 Manager。Worker 独立消费并写 MySQL。
 
 | 模块或角色 | 输入与输出 | 负责 | 依赖边界 |
 | --- | --- | --- | --- |
@@ -60,8 +60,9 @@ P2 沿用相同分层，在入口新增 Room Repository → Room Service。HTTP 
 | backend/internal/config、logging | 配置合并与校验、应用日志和框架日志级别 | P1a |
 | backend/cmd/worker/main.go | Worker 组装、启动与关闭 | P4 |
 | backend/internal/user、room | 用户与房间业务，user/token.go 提供 JWT 和身份 | P1b、P2 |
-| backend/internal/realtime | 公共连接与能力快照；danmaku*.go 管弹幕接入/分发，likes*.go 管点赞接入/恢复/推送；保持一个包 | 当前双业务连接 |
-| backend/internal/likes | 事件、Kafka 收发和消费组、Redis 投影、MySQL 事务及恢复检查 | 当前点赞子链路 |
+| backend/internal/realtime | 握手、连接读写、按账号登记、按场次分发和能力快照 | 共享连接 |
+| backend/internal/distribution | API 内面向观众的实时消费与分发，分别运行点赞和弹幕组 | 双业务实时消费 |
+| backend/internal/likes | 场次校验与点赞提交、事件、Kafka 收发、Redis 投影、MySQL 事务和恢复检查 | 点赞链路 |
 | backend/internal/database/mysql.go | GORM 连接池、迁移版本与所需结构的只读检查 | P1b |
 | backend/cmd/backfill-like-board/main.go | 在停写屏障下补建已有场次的榜单 | 当前点赞榜 |
 | backend/internal/danmaku | 准入、Redis 请求状态、AC、独立 Kafka、SQL 事务及历史、指标 | 本轮 P5 |
@@ -71,9 +72,9 @@ P2 沿用相同分层，在入口新增 Room Repository → Room Service。HTTP 
 | deployments/docker/compose.yaml | 统一 Compose，按阶段启用服务 | P1b 起 |
 | backend/Dockerfile | API、Worker 镜像构建，尚未建立 | P7 目标 |
 
-本轮按业务只增加一个 danmaku 包，原点赞及恢复归属保持。点赞代码集中在 likes，连接状态集中在 realtime，入口负责组装两者。代码阅读入口见 [Backend 结构](../../backend/ARCHITECTURE.md)，本轮基线与回归结果见 [精简重构验证](../verification/reports/backend-refactor.md)。P7 应用镜像仍待建立。
+API 入口组装各业务依赖，最近弹幕缓存由独立消费组更新。Worker 为两类事件各保留一条持久化循环和各自的故障处理。P7 应用镜像仍待建立。[后端源码导航](../../backend/ARCHITECTURE.md) · [结构调整前后对照](../verification/reports/backend-structure.md)
 
-点赞 Kafka 循环对每条记录调用 DecodeLikeRecord，得到已校验事件、Topic 身份、分区及下一条位置。API 的 processLike 依次完成场次初始化、Redis 原子投影和在线内存同步，Worker 回调完成持久化事务，两者成功后各自提交位移。场次字段和锁在 [audience.go](../../backend/internal/realtime/audience.go)，连接帧由 [manager.go](../../backend/internal/realtime/manager.go) 的 `readMessages` 读取；[cmd/api/likes.go](../../backend/cmd/api/likes.go) 的 `runRealtimeConsumer` 负责暂停和复查，`processLike` 负责单条事件。
+点赞消费者解码后取得事件、Topic 身份、分区和下一条位置。API 的 `distribution.Likes.Run` 协调暂停、排空与复查。`deliver` 依次完成场次初始化、Redis 原子投影和本场内存同步。Worker 完成自己的数据库事务后提交位移。[实时消费](../../backend/internal/distribution/likes.go) · [场次状态](../../backend/internal/realtime/audience.go) · [持久化循环](../../backend/cmd/worker/likes.go)
 
 点赞保留原 Kafka 收发与恢复，弹幕在自己的包中维护独立收发与校验；Redis 和 MySQL 操作归仓储。本轮不额外建设 messaging 或审核微服务。外部依赖发生故障时沿用恢复设计中的处理、检查点和复查规则。
 

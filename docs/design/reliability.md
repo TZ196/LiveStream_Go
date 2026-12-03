@@ -102,7 +102,7 @@ CHECKING、READY、RECOVERING、BLOCKED 是点赞的内存状态。普通 API �
 
 ## Worker 事务与失败分类
 
-先看 [点赞 `PersistLike`](../../backend/internal/likes/persistence.go) 和[弹幕 `Persist`](../../backend/internal/danmaku/persistence.go)怎样在同一事务内写业务和检查点，再看 [Worker 回调](../../backend/cmd/worker/main.go)及消费者何时提交 Kafka 位移。两种业务的去重表不同，不能只看函数名就假设相同实现。
+点赞与弹幕各自把业务明细和检查点放入同一事务。Worker 两条循环分别把处理结果交还消费者，成功后提交本组位移。[点赞事务](../../backend/internal/likes/persistence.go) · [弹幕事务](../../backend/internal/danmaku/persistence.go) · [点赞循环](../../backend/cmd/worker/likes.go) · [弹幕循环](../../backend/cmd/worker/danmaku.go)
 
 Worker 以 event_id 在 consumer_inbox 中去重，点赞业务表必须有 event_id 唯一索引，并在同一 MySQL 事务内写入该批次的 click_count 及该分区 next_offset 检查点。重复事件需比较指纹，匹配才跳过业务写入；冲突事件隔离。事务成功后才提交 Kafka 位移；Kafka 提交失败可重新消费，数据库去重保证业务不重复。
 
