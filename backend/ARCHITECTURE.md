@@ -7,7 +7,7 @@
 1. [cmd/api/main.go](cmd/api/main.go)：加载配置，创建数据库、服务和共享连接管理器，启动 HTTP 服务，并安排退出。
 2. [internal/httpserver/server.go](internal/httpserver/server.go)：创建 Hertz，注册路由和中间件。Handler 校验输入、调用业务并映射响应。
 3. `internal/*/service.go`：定义业务规则。Repository 负责 GORM 查询和事务，不把 Hertz 请求上下文传入业务层。
-4. [cmd/worker/main.go](cmd/worker/main.go)：分别运行点赞与弹幕持久化消费者；一个业务失败不自动取消另一个。
+4. Worker 入口组装资源、并行启动两个启用的任务，收到停止信号后等待并关闭。追踪一条记录的事务、重试或阻断，从对应业务文件进入。[Worker 入口](cmd/worker/main.go) · [点赞持久化循环](cmd/worker/likes.go) · [弹幕持久化循环](cmd/worker/danmaku.go)
 5. [cmd/migrate/main.go](cmd/migrate/main.go) 与 [migrations/migrate.go](migrations/migrate.go)：独立执行版本迁移；API/Worker 启动只检查结构，不自动迁移。
 
 实际所需数据库版本由 [database/mysql.go](internal/database/mysql.go) 的 `RequiredSchemaVersion` 决定；当前为 V9。执行迁移前先读 [迁移边界](../docs/design/database.md#迁移与版本)，不要把编写迁移等同于授权执行生产迁移。
@@ -20,9 +20,9 @@
 
 ## 连接：先取得票据，再升级 WebSocket
 
-浏览器持 Bearer 调用 [httpserver/realtime.go](internal/httpserver/realtime.go) 的票据接口；[realtime/ticket.go](internal/realtime/ticket.go) 签发、核销绑定房间、场次和 Origin 的一次性票据。Hertz 将 `/ws/rooms/:id` 经 adaptor 交给 [realtime/manager.go](internal/realtime/manager.go)，后者检查票据并开始读循环。
+浏览器持 Bearer 换取一次性房间票据。Hertz 将 `/ws/rooms/:id` 交给 `ServeHTTP`。它核销票据、占用连接名额，升级后复查场次并取得 Redis 归属。登记成功后，`runConnection` 等首帧写出，再开始读消息。[HTTP 票据路由](internal/httpserver/realtime.go) · [票据](internal/realtime/ticket.go) · [握手](internal/realtime/handshake.go) · [连接生命周期](internal/realtime/connection.go)
 
-连接放在 [realtime/audience.go](internal/realtime/audience.go) 的场次对象中，[delivery.go](internal/realtime/delivery.go) 管理单连接写队列。[ownership.go](internal/realtime/ownership.go) 用 Redis 确认账号归属，[presence.go](internal/realtime/presence.go) 替换本地连接并生成在线人数。握手、消息和配额见 [WebSocket 协议](../docs/design/websocket-protocol.md)。
+按账号查当前窗口和实际连接名额，看 `presenceState`。按场次查观众和待广播状态，看 `audience`。每个 `connection` 持有自己的有界发送队列、关闭信号和租期，写循环独占该 Socket 的业务写入。[成员登记与人数](internal/realtime/presence.go) · [场次目录](internal/realtime/audience.go) · [Redis 归属](internal/realtime/ownership.go) · [消息投递](internal/realtime/delivery.go)
 
 ## 点赞：一条请求，两个独立消费组
 
@@ -32,10 +32,10 @@
                          └─ live-persistence → MySQL 事务
 ```
 
-1. [frontend/src/likes.ts](../frontend/src/likes.ts) 聚合 500 毫秒内点击，保留待确认批次；[realtime/likes.go](internal/realtime/likes.go) 校验消息，通过场次准入后调用[点赞登记](internal/likes/requests.go)。
-2. [likes/event.go](internal/likes/event.go) 构造稳定事件身份；[likes/kafka_producer.go](internal/likes/kafka_producer.go) 等待 Broker 确认后返回。ACK 只代表 Kafka 接受，不代表广播送达或 MySQL 已落库。
-3. [cmd/api/likes.go](cmd/api/likes.go) 的 `processLike` 调用 [likes/projection.go](internal/likes/projection.go) 与 [project_like.lua](internal/likes/lua/project_like.lua)，原子去重并更新 Redis 投影。随后 [realtime/likes_updates.go](internal/realtime/likes_updates.go) 和 [realtime/likes_leaderboard.go](internal/realtime/likes_leaderboard.go) 合并并推送状态。
-4. Worker 使用[点赞批量仓储](internal/likes/persistence_batch.go)在同一事务中写 `consumer_inbox`、有效点赞、已核实的异常与检查点；成功后才提交本消费组的 Kafka 位移。两组各自接收事件，组内成员是分工，不是多 API 实例广播。
+1. 浏览器按 500 毫秒收集点击，首次发送后保留原编号和数量。WS 接入层解帧、生成稳定事件编号、登记在途发布。[客户端](../frontend/src/likes.ts) · [点赞接入](internal/realtime/likes.go)
+2. `likes.Service.Submit` 核对当前场次，再固定同一编号的数量，然后交给共用的 Producer。Broker 确认后客户端才收到 ACK。恢复流程等待真实发送排空后再切换投影。[提交服务](internal/likes/service.go) · [请求登记](internal/likes/requests.go) · [准入与排空](internal/realtime/admission.go)
+3. `distribution.Likes.deliver` 核对原版或 Worker 已提交的隔离记录，为正常点赞初始化投影、原子计数并推送更新。[实时消费](internal/distribution/likes.go) · [历史核对](internal/likes/quarantine.go) · [计数脚本](internal/likes/lua/project_like.lua)
+4. Worker 批量核对重放，将正常点赞、已确认的异常与分区检查点放在同一事务，成功后提交 Kafka 位移。[Worker 点赞入口](cmd/worker/likes.go) · [批量事务](internal/likes/persistence_batch.go)
 
 例如同一编号先登记 3 赞，重发 3 赞只计一次，改发 4 赞会被入口拒绝。要新加 1 赞，用新的请求编号。遇到旧版 Kafka 记录时，实时组先核对 MySQL 原版或该位置的持久化隔离记录。[实时核对](internal/likes/quarantine.go) · [可靠性设计](../docs/design/reliability.md)
 
@@ -49,8 +49,8 @@
 ```
 
 1. [realtime/danmaku.go](internal/realtime/danmaku.go) 接收消息，[danmaku/service.go](internal/danmaku/service.go) 按顺序核对原请求、登记限流、审核、冻结事件并发布。审核器由 [danmaku/moderation.go](internal/danmaku/moderation.go) 在启动时加载 [词库](configs/moderation_words.tsv)；命中时不发布 Kafka。
-2. [cmd/api/danmaku.go](cmd/api/danmaku.go) 启动实时组和最近缓存组。[realtime/danmaku_delivery.go](internal/realtime/danmaku_delivery.go) 使用每场有界队列串行分发；[danmaku/recent.go](internal/danmaku/recent.go) 维护每场 Redis ZSET，最近查询每页最多 20 条。
-3. [cmd/worker/main.go](cmd/worker/main.go) 调用[弹幕批量仓储](internal/danmaku/persistence_batch.go)，将正常弹幕、异常隔离记录及各分区检查点放在同一事务；弹幕依靠业务表唯一键去重，不使用点赞的 `consumer_inbox`。[failed_events.go](internal/danmaku/failed_events.go) 处理可隔离的永久异常。
+2. API 启动三个任务。健康检查决定新弹幕能否提交，实时组向当前场次有界队列分发，最近缓存组独立更新 Redis。[启动与健康检查](cmd/api/danmaku.go) · [观众分发](internal/distribution/danmaku.go) · [最近缓存](internal/danmaku/recent_consumer.go)
+3. Worker 按业务唯一键核对冻结事件，将正常明细、持久隔离和分区检查点在同一批事务内提交。[Worker 弹幕入口](cmd/worker/danmaku.go) · [批量仓储](internal/danmaku/persistence_batch.go)
 4. [httpserver/danmaku.go](internal/httpserver/danmaku.go) 暴露最近缓存与既有 MySQL 历史接口。[frontend/src/danmaku.ts](../frontend/src/danmaku.ts) 在连接后请求最近缓存；[RoomDanmaku.vue](../frontend/src/components/RoomDanmaku.vue) 处理展示和上拉分页。缓存缺失时 [recent_recovery.go](internal/danmaku/recent_recovery.go) 等待持久化屏障，再从现有 MySQL 弹幕表重建；恢复刚完成时屏障后的消费仍可能有延迟。
 
 V2 事件冻结服务端接收时间，供最近缓存及重建使用；V1 仍可读取，但没有可靠的服务端时间，不进入 V2 最近缓存。详细时间、分页及故障边界见 [可靠性设计](../docs/design/reliability.md#最近弹幕旁路缓存)。

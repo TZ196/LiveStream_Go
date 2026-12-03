@@ -1,6 +1,6 @@
 # LiveStream 当前状态
 
-更新于 2026 年 12 月 3 日。批量落库与点赞首次登记在 `feat/worker-batch-persistence` 分支，基线为 main 的 `b7ed84d`。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
+更新于 2026 年 12 月 3 日。后端按业务整理，Worker 批量写库，点赞在发布前固定首次提交的数量。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
 
 ## 当前进度
 
@@ -11,19 +11,22 @@
 | 弹幕 | 独立 Topic、实时组与持久化组；80 条文件词库及 AC；每用户每房间 10 秒/10 次；两个业务消费组的永久坏消息可分别隔离。另有独立最近缓存消费组 |
 | 共享连接与前端 | 同账号只保留一条有效直播连接。Redis 负责归属租约，RoomHub 负责本地替换和在线人数。已接入统计接口、页面展示、退出提示与连接配额 |
 | 直播页面 | 左侧本地图片演示画面，点赞总数在头像旁；右侧上榜单、下聊天；审核拒绝只短提示并移出本地队列，隐藏队列明细和数量；未知结果保留原 ID 与简洁核对入口，手机纵向布局 |
-| 数据版本 | 代码要求 V9，本轮在空卷完成 V1 至 V9 迁移。原开发库已停止，上一次核对为 V8 |
+| 数据版本 | 代码要求 V9，本轮只在隔离库执行已有迁移。11 月 30 日记录的原开发库版本为 V8 |
 | 最近弹幕缓存 | 每场最多缓存 300 条；场次恢复合并、TTL 随机抖动、短期否定缓存、单进程查询限流和预热退避已接入；隔离环境验证及未覆盖项见[报告](verification/reports/recent-danmaku.md) |
 | 接收时间 | V9 增加可空服务端接收时间，新事件采用 V2；旧事件不填充推测值，升级与验证情况见数据设计与报告 |
 | 测试管理 | 现有及新增测试源码保留本地，新检出不包含这些用例 |
 | 超时与退出 | 统一 Redis Context 网络期限；房间和榜单等待可取消；Producer 有界等待及真实排空；HTTP 写出和 WS 接入预算；API/Worker 共享退出期限。实测与剩余边界见[报告](verification/reports/backend-timeouts.md) |
 | Worker 批量写库 | 默认 500 条、50 毫秒或 1 MiB 刷新。重复在批内核对，点赞、弹幕各自在本批事务内保存正常明细和已确认异常。隔离 V9 实际跑过满批、故障、重放与互动开关场景。[报告](verification/reports/worker-batch-persistence.md) |
+| 后端结构 | Worker 按业务持久化，API 的观众消费归入 `distribution`，点赞由 `likes.Service.Submit` 提交，握手、连接生命周期和成员状态分别维护 |
 | 部署与测量 | 中间件 Compose、两个宿主入口；已做真实浏览器及短时负载，应用镜像和长时容量仍待后续 |
 
 ## 验证入口
 
+Redis 停机期间 Worker 追平、AOF 保留时继续使用原计数、数据清空后从 3 赞恢复到 7 赞的实测见[恢复报告](verification/reports/like-recovery.md#2026-12-03-后端整合后的-redis-故障复测)。
+
 本轮 [Worker 批量写库报告](verification/reports/worker-batch-persistence.md) 包含各组满 500 条后的首个检查点、同号 3/4 赞的取值、故障期间两端位移、恢复后的明细和 InnoDB 缓冲池实测值。
 
-前一轮[超时与退出报告](verification/reports/backend-timeouts.md)包含逐文件说明、故障注入、真实进程验证及八组面试回答。全包静态检查、测试、竞态检查和构建通过；真实同请求重试后保持 3 赞/1 条弹幕，正常与预算不足退出分别验证。该样本不证明容量上限。
+结构整理的四种开关、重复请求、换窗及退出验证见[结构报告](verification/reports/backend-structure.md)。此前各项超时和退出检查见[超时报告](verification/reports/backend-timeouts.md)。
 
 见[弹幕、AC 和业务隔离报告](verification/reports/danmaku.md)的整理、主干合并、本地启动及直播页面增补。页面改版通过前端本地用例、类型检查和构建；真实 Chrome 核对桌面布局、审核提示、改后发送、点赞及五次原 ID 重试后的核对；手机 390 像素无横向溢出。显示边界和关房画面使用浏览器夹具单独核对，本次未测性能容量。原后端验证保留各自执行范围。
 

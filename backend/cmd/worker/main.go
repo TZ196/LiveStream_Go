@@ -83,43 +83,7 @@ func run() error {
 		go func() {
 			defer workers.Done()
 			defer running.Add(-1)
-			for ctx.Err() == nil {
-				check, cancel := context.WithTimeout(ctx, 15*time.Second)
-				group, err := likes.OpenConsumerGroup(check, likeConfig.Brokers, "live-persistence", likeConfig.PersistenceConsumers, repository.ValidatePersistenceStartup)
-				cancel()
-				if err == nil {
-					activeLikes.Store(group)
-					metrics.Consumer.WithLabelValues("live-persistence").Set(1)
-					slog.Info("persistence_consumer_running", "group", "live-persistence", "state", "RUNNING")
-					err = group.RunBatch(ctx, processing, batchConfig, repository)
-					if ctx.Err() != nil {
-						likeLeftover = group
-						return
-					}
-					activeLikes.Store(nil)
-					closing, done := context.WithTimeout(ctx, 5*time.Second)
-					err = errors.Join(err, group.CloseContext(closing))
-					done()
-					if ctx.Err() != nil {
-						likeLeftover = group
-						return
-					}
-				}
-				metrics.Consumer.WithLabelValues("live-persistence").Set(0)
-				if ctx.Err() != nil {
-					return
-				}
-				slog.Error("persistence_consumer_paused", "group", "live-persistence", "error", err)
-				if errors.Is(err, likes.ErrRecoveryBlocked) {
-					<-ctx.Done()
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(3 * time.Second):
-				}
-			}
+			likeLeftover = consumeLikes(ctx, processing, likeConfig, batchConfig, repository, metrics.Consumer, &activeLikes)
 		}()
 	}
 	if danmakuConfig.Enabled {
@@ -130,41 +94,7 @@ func run() error {
 		go func() {
 			defer workers.Done()
 			defer running.Add(-1)
-			for ctx.Err() == nil {
-				check, cancel := context.WithTimeout(ctx, 15*time.Second)
-				group, err := danmaku.OpenConsumerGroup(check, danmakuConfig.Brokers, danmaku.PersistenceGroup, danmakuConfig.PersistenceConsumers, repository.ValidateCheckpoint)
-				cancel()
-				if err == nil {
-					activeDanmaku.Store(group)
-					slog.Info("persistence_consumer_running", "group", danmaku.PersistenceGroup, "state", "RUNNING")
-					err = group.RunObservedBatch(ctx, processing, batchConfig, repository, metrics)
-					if ctx.Err() != nil {
-						danmakuLeftover = group
-						return
-					}
-					activeDanmaku.Store(nil)
-					closing, done := context.WithTimeout(ctx, 5*time.Second)
-					err = errors.Join(err, group.CloseContext(closing))
-					done()
-					if ctx.Err() != nil {
-						danmakuLeftover = group
-						return
-					}
-				}
-				if ctx.Err() != nil {
-					return
-				}
-				slog.Error("persistence_consumer_paused", "group", danmaku.PersistenceGroup, "error", err)
-				if errors.Is(err, danmaku.ErrBlocked) || errors.Is(err, danmaku.ErrConflict) {
-					<-ctx.Done()
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(3 * time.Second):
-				}
-			}
+			danmakuLeftover = consumeDanmaku(ctx, processing, danmakuConfig, batchConfig, repository, metrics, &activeDanmaku)
 		}()
 	}
 	done := make(chan struct{})

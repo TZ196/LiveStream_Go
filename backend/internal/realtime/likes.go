@@ -29,7 +29,7 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 		return false
 	}
 	ctx, cancel := context.WithTimeout(manager.dispatchCtx, 5*time.Second)
-	err = manager.publishLike(ctx, proof, event)
+	err = manager.submitLike(ctx, event)
 	cancel()
 	if err != nil {
 		if errors.Is(err, likes.ErrRequestConflict) {
@@ -44,20 +44,13 @@ func (manager *Manager) receiveLike(client *connection, proof ticket, input fram
 	return true
 }
 
-// publishLike 登记在途发布后在锁外查询和发送；暂停等待调用返回，Drain 另行核对真实发送结束。
-func (manager *Manager) publishLike(ctx context.Context, proof ticket, event likes.LikeEvent) error {
+// submitLike 登记在途发布后在锁外查询和发送；暂停等待调用返回，Drain 另行核对真实发送结束。
+func (manager *Manager) submitLike(ctx context.Context, event likes.LikeEvent) error {
 	if err := manager.beginLikePublish(ctx); err != nil {
 		return err
 	}
 	defer manager.endLikePublish()
-	active, err := manager.rooms.ActiveSession(ctx, proof.roomID)
-	if err != nil || active.ID != proof.sessionID {
-		return errors.New("直播场次已改变")
-	}
-	if err := manager.current.Load().initializer.BindRequest(ctx, event); err != nil {
-		return err
-	}
-	return manager.producer.PublishLike(ctx, event)
+	return manager.likeService.Submit(ctx, event, manager.current.Load().initializer)
 }
 
 // readLikeCount 兼容旧客户端的空对象；新请求只接收正的 int64 点击数。
@@ -173,8 +166,8 @@ func (manager *Manager) UseProjection(projection *likes.ProjectionRepository, in
 }
 
 // ConfigureLikes 只在监听前组装；业务恢复随后原子替换投影快照。
-func (manager *Manager) ConfigureLikes(producer *likes.Producer, projection *likes.ProjectionRepository, initializer *likes.ProjectionInitializer) {
-	manager.producer = producer
+func (manager *Manager) ConfigureLikes(service *likes.Service, projection *likes.ProjectionRepository, initializer *likes.ProjectionInitializer) {
+	manager.likeService = service
 	manager.likesEnabled.Store(true)
 	manager.state.Store("CHECKING")
 	manager.current.Store(&projectionState{projection: projection, initializer: initializer, epoch: projection.Epoch(), generation: 1})

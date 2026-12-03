@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -12,6 +11,7 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/config"
 	"github.com/TZ196/LiveStream_Go/backend/internal/danmaku"
 	"github.com/TZ196/LiveStream_Go/backend/internal/database"
+	"github.com/TZ196/LiveStream_Go/backend/internal/distribution"
 	"github.com/TZ196/LiveStream_Go/backend/internal/httpserver"
 	"github.com/TZ196/LiveStream_Go/backend/internal/realtime"
 	"github.com/TZ196/LiveStream_Go/backend/internal/room"
@@ -55,137 +55,22 @@ func startDanmaku(parent context.Context, db *gorm.DB, rooms *room.Service, user
 	running.Store(3)
 	var realtimeLeftover, cacheLeftover *danmaku.ConsumerGroup
 	workers.Add(3)
-	// 后台定期核对 Redis 请求账本与历史依据，取消时停止依赖探测。
+	// 三个任务分别更新提交健康状态、分发给本场观众、填充最近缓存。
 	go func() {
 		defer workers.Done()
 		defer running.Add(-1)
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			check, done := context.WithTimeout(ctx, 3*time.Second)
-			history, err := repository.HasHistory(check)
-			if err == nil {
-				var logs bool
-				logs, err = producer.HasEvents(check)
-				history = history || logs
-			}
-			if err == nil {
-				err = service.Store.Check(check, history)
-			}
-			done()
-			service.SetHealthy(err == nil)
-			if err != nil && ctx.Err() == nil {
-				logger.Warn("danmaku_dependencies_unavailable", "error", err)
-			}
-			select {
-			case <-ctx.Done():
-				service.SetHealthy(false)
-				return
-			case <-ticker.C:
-			}
-		}
+		monitorDanmakuDependencies(ctx, service, producer, logger)
 	}()
-	// 实时组在本循环中启动、退出和重试，永久恢复冲突保留为阻断状态。
+	delivery := distribution.Danmaku{Hub: manager, Service: service, Logger: logger}
 	go func() {
 		defer workers.Done()
 		defer running.Add(-1)
-		for ctx.Err() == nil {
-			check, done := context.WithTimeout(ctx, 15*time.Second)
-			group, err := danmaku.OpenConsumerGroup(check, cfg.Brokers, danmaku.RealtimeGroup, cfg.RealtimeConsumers, service.Store.ValidateRealtime)
-			done()
-			if err == nil {
-				service.SetConsuming(true)
-				logger.Info("danmaku_realtime_running")
-				// 正常记录分发完成后推进实时检查点；第二个回调负责异常记录留证。
-				err = group.RunObserved(ctx, func(ctx context.Context, record danmaku.Record) error {
-					if err := manager.QueueDanmaku(ctx, record); err != nil {
-						return err
-					}
-					return service.Store.MarkRealtime(ctx, record)
-				}, func(ctx context.Context, failed danmaku.FailedRecord) error {
-					// 消费者确认永久异常时调用，隔离成功后才推进这条记录对应的位置。
-					// 实时组先独立落库隔离，再推进自己的 Redis 进度，最后由消费循环提交 Kafka。
-					if err := repository.Quarantine(ctx, failed); err != nil {
-						return err
-					}
-					position := danmaku.Record{TopicID: failed.TopicID, Partition: failed.Raw.Partition, NextOffset: failed.Raw.Offset + 1}
-					return service.Store.MarkRealtime(ctx, position)
-				}, service.Metrics)
-				if ctx.Err() != nil {
-					realtimeLeftover = group
-					service.SetConsuming(false)
-					return
-				}
-				closing, done := context.WithTimeout(ctx, 5*time.Second)
-				err = errors.Join(err, group.CloseContext(closing))
-				done()
-				if ctx.Err() != nil {
-					realtimeLeftover = group
-					service.SetConsuming(false)
-					return
-				}
-			}
-			service.SetConsuming(false)
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Error("danmaku_realtime_paused", "error", err)
-			if errors.Is(err, danmaku.ErrBlocked) || errors.Is(err, danmaku.ErrConflict) {
-				<-ctx.Done()
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
-			}
-		}
+		realtimeLeftover = delivery.Run(ctx, cfg)
 	}()
-	// 独立缓存组持续写最近弹幕，暂时失败后在本循环中重新建立消费会话。
 	go func() {
 		defer workers.Done()
 		defer running.Add(-1)
-		for ctx.Err() == nil {
-			check, done := context.WithTimeout(ctx, 15*time.Second)
-			// 最近缓存允许按其保留窗口重建，建组校验回调在这里直接放行。
-			group, err := danmaku.OpenConsumerGroup(check, cfg.Brokers, danmaku.RecentCacheGroup, cfg.RealtimeConsumers, func(context.Context, string, map[int32]int64) error { return nil })
-			done()
-			if err == nil {
-				// 每条记录由此回调更新缓存，已确定的同编号内容冲突记录日志后跳过。
-				err = group.RunObserved(ctx, func(ctx context.Context, record danmaku.Record) error {
-					err := recent.Add(ctx, record)
-					if errors.Is(err, danmaku.ErrRecentConflict) {
-						logger.Warn("danmaku_recent_conflict", "event_id", record.Event.EventID, "partition", record.Partition, "offset", record.NextOffset-1)
-						return nil
-					}
-					return err
-				}, func(_ context.Context, failed danmaku.FailedRecord) error {
-					// 缓存组的坏消息回调记录来源位置，后续可从持久化明细重新回填缓存。
-					logger.Warn("danmaku_recent_invalid", "partition", failed.Raw.Partition, "offset", failed.Raw.Offset)
-					return nil
-				}, service.Metrics)
-				if ctx.Err() != nil {
-					cacheLeftover = group
-					return
-				}
-				closing, done := context.WithTimeout(ctx, 5*time.Second)
-				err = errors.Join(err, group.CloseContext(closing))
-				done()
-				if ctx.Err() != nil {
-					cacheLeftover = group
-					return
-				}
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Error("danmaku_recent_paused", "error", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
-			}
-		}
+		cacheLeftover = recent.Consume(ctx, cfg.Brokers, cfg.RealtimeConsumers, service.Metrics, logger)
 	}()
 	// 主入口关闭时先取消后台任务并等待，再依次释放恢复器与中间件客户端。
 	done := make(chan struct{})
@@ -222,5 +107,34 @@ func startDanmaku(parent context.Context, db *gorm.DB, rooms *room.Service, user
 			return err
 		}
 		return client.Close()
+	}
+}
+
+// monitorDanmakuDependencies 周期核对请求账本及历史依据，取消时关闭新弹幕准入。
+func monitorDanmakuDependencies(ctx context.Context, service *danmaku.Service, producer *danmaku.Producer, logger *slog.Logger) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		check, done := context.WithTimeout(ctx, 3*time.Second)
+		history, err := service.Repository.HasHistory(check)
+		if err == nil {
+			var logs bool
+			logs, err = producer.HasEvents(check)
+			history = history || logs
+		}
+		if err == nil {
+			err = service.Store.Check(check, history)
+		}
+		done()
+		service.SetHealthy(err == nil)
+		if err != nil && ctx.Err() == nil {
+			logger.Warn("danmaku_dependencies_unavailable", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			service.SetHealthy(false)
+			return
+		case <-ticker.C:
+		}
 	}
 }

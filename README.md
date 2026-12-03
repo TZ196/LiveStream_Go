@@ -52,7 +52,7 @@
 
 票据有效期为 30 秒、只能消费一次；它保存在 API 进程内存，并非 Redis 共享票据。每条连接有独立写循环和有界发送队列，慢客户端不会无限阻塞房间广播。当前按单 API 实例设计，进程内连接和票据不能直接跨实例共享。
 
-源码：[票据](backend/internal/realtime/ticket.go)、[连接管理与读循环](backend/internal/realtime/manager.go)、[写循环](backend/internal/realtime/delivery.go)、[前端连接与重连](frontend/src/realtime.ts)。
+从房间票据进入握手，随后沿首帧、读循环和唯一写循环追踪一条连接。[票据](backend/internal/realtime/ticket.go) · [握手](backend/internal/realtime/handshake.go) · [连接生命周期](backend/internal/realtime/connection.go) · [写循环](backend/internal/realtime/delivery.go) · [前端重连](frontend/src/realtime.ts)
 
 ### 3. 点赞：批量发送、实时投影与持久化
 

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,100 +25,6 @@ func encodeFrame(kind string, data any) ([]byte, error) {
 		Type    string `json:"type"`
 		Data    any    `json:"data"`
 	}{1, kind, data})
-}
-
-// connection 持有一个真实 Socket、发送队列、关闭信号以及身份和归属租期。
-type connection struct {
-	socket       *websocket.Conn
-	send         chan *outbound
-	done         chan struct{}
-	delivery     sync.Mutex
-	metrics      *deliveryMetrics
-	probe        *deliveryProbe
-	endReason    string
-	leaseUntil   time.Time
-	authUntil    time.Time
-	leaseChanged chan struct{}
-}
-
-// newConnection 为新 Socket 建立有界发送队列，并按固定比例启用投递延迟采样。
-func (m *Manager) newConnection(socket *websocket.Conn) *connection {
-	c := &connection{socket: socket, send: make(chan *outbound, 128), done: make(chan struct{}), metrics: m.metrics, leaseChanged: make(chan struct{}, 1)}
-	if (m.connections.Add(1)-1)%64 == 0 {
-		c.probe = &deliveryProbe{}
-	}
-	return c
-}
-
-// 调用方持有 delivery。首次关闭立即禁止任何新入队，物理关闭交给连接的读写协程。
-func (c *connection) stopLocked(reason string) {
-	select {
-	case <-c.done:
-	default:
-		c.endReason = reason
-		close(c.done)
-		c.metrics.closes.WithLabelValues(reason).Inc()
-	}
-}
-
-// stop 在投递锁保护下停用连接，使并发退出路径可以重复调用。
-func (c *connection) stop(reason string) {
-	c.delivery.Lock()
-	c.stopLocked(reason)
-	c.delivery.Unlock()
-}
-
-// acceptingLocked 检查关闭、身份到期与租约到期状态，调用方须持有连接投递锁。
-func (c *connection) acceptingLocked() bool {
-	select {
-	case <-c.done:
-		return false
-	default:
-	}
-	now := time.Now()
-	if !c.authUntil.IsZero() && !c.authUntil.After(now) {
-		c.stopLocked("auth_expired")
-		return false
-	}
-	if !c.leaseUntil.IsZero() && !c.leaseUntil.After(now) {
-		c.stopLocked("lease_expired")
-		return false
-	}
-	return true
-}
-
-// 业务帧准入和连接停用用同一把短锁。通过后，在途发布可按原场次完成。
-func (c *connection) accepting() bool {
-	c.delivery.Lock()
-	defer c.delivery.Unlock()
-	return c.acceptingLocked()
-}
-
-// leaseDeadline 在投递锁保护下读取当前连接的归属租约截止时间。
-func (c *connection) leaseDeadline() time.Time {
-	c.delivery.Lock()
-	defer c.delivery.Unlock()
-	return c.leaseUntil
-}
-
-// extendLease 更新确认后的租期并通知写循环重新设置到期定时器。
-func (c *connection) extendLease(deadline time.Time) {
-	c.delivery.Lock()
-	defer c.delivery.Unlock()
-	if !c.acceptingLocked() {
-		return
-	}
-	if c.authUntil.Before(deadline) {
-		deadline = c.authUntil
-	}
-	if !deadline.After(c.leaseUntil) {
-		return
-	}
-	c.leaseUntil = deadline
-	select {
-	case c.leaseChanged <- struct{}{}:
-	default:
-	}
 }
 
 // closeCode 将连接关闭原因转换为前端能够识别的 WebSocket 关闭码。

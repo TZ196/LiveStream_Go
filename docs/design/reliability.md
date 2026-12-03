@@ -106,7 +106,7 @@ CHECKING、READY、RECOVERING、BLOCKED 是点赞的内存状态。普通 API �
 
 ## Worker 事务与失败分类
 
-点赞按 Inbox 指纹核对重放，弹幕按完整冻结事件核对。两个持久化组独立运行，各成员收集一批后访问数据库。[点赞批量仓储](../../backend/internal/likes/persistence_batch.go) · [弹幕批量仓储](../../backend/internal/danmaku/persistence_batch.go) · [Worker 入口](../../backend/cmd/worker/main.go)
+点赞按原版的请求指纹核对重放，弹幕按完整冻结事件核对。Worker 两个消费组独立组批，各自在事务中写入正常明细、已核实异常和分区检查点，成功后提交本组位移。[点赞循环](../../backend/cmd/worker/likes.go) · [点赞仓储](../../backend/internal/likes/persistence_batch.go) · [弹幕循环](../../backend/cmd/worker/danmaku.go) · [弹幕仓储](../../backend/internal/danmaku/persistence_batch.go)
 
 Worker 批量核对 event_id、(user_id, request_id) 两个唯一键、冻结事件和已写入的点击数。已有可信明细时保留原版。第一次遇到旧事件时，按该分区的消费顺序保留首条有效记录。跨房间的历史冲突可能落入不同分区，两者没有全局先后顺序，MySQL 的唯一键决定哪笔事务先成功。相同内容重放只推进位置。
 

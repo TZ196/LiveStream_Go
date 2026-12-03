@@ -54,6 +54,7 @@
 - [最近弹幕缓存与服务端时间](verification/reports/recent-danmaku.md)
 - [后端超时边界、退出验证与面试回答](verification/reports/backend-timeouts.md)
 - [Worker 批量持久化交付与检查边界](verification/reports/worker-batch-persistence.md)
+- [后端结构调整与四种互动开关的行为对照](verification/reports/backend-structure.md)
 
 ## 维护约定
 
