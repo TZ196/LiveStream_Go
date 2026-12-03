@@ -12,11 +12,12 @@ import (
 	"github.com/TZ196/LiveStream_Go/backend/internal/distribution"
 	"github.com/TZ196/LiveStream_Go/backend/internal/likes"
 	"github.com/TZ196/LiveStream_Go/backend/internal/realtime"
+	"github.com/TZ196/LiveStream_Go/backend/internal/room"
 	"gorm.io/gorm"
 )
 
 // startLikes 只组装点赞依赖并启动检查/恢复，共享连接由 API main 管理。
-func startLikes(parent context.Context, db *gorm.DB, manager *realtime.Manager, logger *slog.Logger) (func(context.Context) error, error) {
+func startLikes(parent context.Context, db *gorm.DB, rooms *room.Service, manager *realtime.Manager, logger *slog.Logger) (func(context.Context) error, error) {
 	cfg, err := config.LoadLikes()
 	if err != nil {
 		return nil, err
@@ -36,7 +37,9 @@ func startLikes(parent context.Context, db *gorm.DB, manager *realtime.Manager, 
 		_ = redisClient.Close()
 		return nil, err
 	}
-	manager.ConfigureLikes(producer, initial, likes.NewProjectionInitializer(db, initial))
+	submission := likes.NewService(rooms, producer)
+	initializer := likes.NewProjectionInitializer(db, initial)
+	manager.ConfigureLikes(submission, initial, initializer)
 	recovery := likes.NewRecovery(db, redisClient, cfg.Brokers, cfg.ProjectionEpoch)
 	ctx, stop := context.WithCancel(parent)
 	var wait sync.WaitGroup

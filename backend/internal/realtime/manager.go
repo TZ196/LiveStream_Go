@@ -27,7 +27,7 @@ import (
 type Manager struct {
 	Tickets          *Tickets
 	rooms            *room.Service
-	producer         *likes.Producer
+	likeService      *likes.Service
 	users            *user.Repository
 	current          atomic.Pointer[projectionState]
 	state            atomic.Value // CHECKING、READY、RECOVERING、BLOCKED；只存 string。
@@ -74,9 +74,9 @@ type frame struct {
 	Data      json.RawMessage `json:"data"`
 }
 
-// NewManager 组装房间查询、一次性票据和 Kafka Producer。
-func NewManager(rooms *room.Service, producer *likes.Producer, projection *likes.ProjectionRepository, initializer *likes.ProjectionInitializer, users *user.Repository, epoch string) *Manager {
-	manager := &Manager{Tickets: NewTickets(), rooms: rooms, producer: producer, users: users, audiences: make(map[uint64]*audience)}
+// NewManager 建立共享连接管理器，互动能力在开始监听前分别挂接。
+func NewManager(rooms *room.Service, users *user.Repository) *Manager {
+	manager := &Manager{Tickets: NewTickets(), rooms: rooms, users: users, audiences: make(map[uint64]*audience)}
 	manager.instanceID = uuid.NewString()
 	manager.members = make(map[string]*roomMember)
 	manager.handshakes = make(map[string]struct{})
@@ -85,12 +85,8 @@ func NewManager(rooms *room.Service, producer *likes.Producer, projection *likes
 	manager.publishesChanged = make(chan struct{})
 	manager.joinTimeout = 6 * time.Second
 	manager.closeDone = make(chan struct{})
-	manager.current.Store(&projectionState{projection: projection, initializer: initializer, epoch: epoch, generation: 1})
+	manager.current.Store(&projectionState{generation: 1})
 	manager.state.Store("BLOCKED")
-	if producer != nil || projection != nil {
-		manager.likesEnabled.Store(true)
-		manager.state.Store("CHECKING")
-	}
 	manager.dispatchCtx, manager.dispatchCancel = context.WithCancel(context.Background())
 	manager.metrics = newDeliveryMetrics(manager)
 	return manager

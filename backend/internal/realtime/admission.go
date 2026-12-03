@@ -102,7 +102,7 @@ func (m *Manager) beginLikePublish(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !m.available.Load() || m.producer == nil {
+	if !m.available.Load() || m.likeService == nil {
 		return errAdmissionClosed
 	}
 	m.publishing++
