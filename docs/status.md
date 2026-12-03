@@ -1,6 +1,6 @@
 # LiveStream 当前状态
 
-更新于 2026 年 12 月 3 日。后端按业务整理，Worker 批量写库，点赞在发布前固定首次提交的数量。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
+更新于 2026 年 12 月 4 日。后端按业务整理，Worker 批量写库，点赞在发布前固定首次提交的数量。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
 
 ## 当前进度
 
@@ -18,7 +18,7 @@
 | 超时与退出 | 统一 Redis Context 网络期限；房间和榜单等待可取消；Producer 有界等待及真实排空；HTTP 写出和 WS 接入预算；API/Worker 共享退出期限。实测与剩余边界见[报告](verification/reports/backend-timeouts.md) |
 | Worker 批量写库 | 默认 500 条、50 毫秒或 1 MiB 刷新。重复在批内核对，点赞、弹幕各自在本批事务内保存正常明细和已确认异常。隔离 V9 实际跑过满批、故障、重放与互动开关场景。[报告](verification/reports/worker-batch-persistence.md) |
 | 后端结构 | Worker 按业务持久化，API 的观众消费归入 `distribution`，点赞由 `likes.Service.Submit` 提交，握手、连接生命周期和成员状态分别维护 |
-| 部署与测量 | 中间件 Compose、两个宿主入口；已做真实浏览器及短时负载，应用镜像和长时容量仍待后续 |
+| 部署与测量 | 已在隔离 Compose 环境用同一应用镜像运行一个 API 和一个 Worker。十人双房网页验收通过，1,000 人同房、每秒 10 条弹幕时，180 万次应收广播全部到达。各档的发送确认、观众收帧与写库分别核对。[分档实测](verification/reports/monolith-interaction-ladder.md) |
 
 ## 验证入口
 
@@ -47,6 +47,7 @@ Redis 停机期间 Worker 追平、AOF 保留时继续使用原计数、数据�
 | TODO-05 | 最近缓存的 Redis 重启、持续故障、并发恢复、浏览器滚动及缓存消费组日志过期仍待验证；整体 Redis 容量与负载仍未测量 |
 | TODO-06 | 原弹幕实时组在 Redis 处理进度大于零、Kafka 尚无首次提交位置时会 BLOCKED，强制结束隔离进程后已复现；需另行设计领先区间去重核验，本轮不改变恢复规则 |
 | TODO-07 | 点赞重建期限耗尽可能残留未启用投影版本；有效版本不受影响，过期版本清理与长时退出尾延迟待后续维护和测量 |
+| TODO-08 | 本机 Kafka 4.0.0 协调器记录负耗时，曾导致消费位移提交失败。已记录后台写库停顿、点赞准入暂停及原编号补发结果，仍需在独立时钟环境确认触发条件及复现概率。[故障时间线与对照](verification/reports/monolith-interaction-ladder.md#首次持久化停顿的时间线) |
 
 ## 下一步
 
