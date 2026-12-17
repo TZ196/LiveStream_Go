@@ -48,7 +48,7 @@ curl -i http://127.0.0.1:8080/healthz
 curl -i http://127.0.0.1:8080/readyz
 ```
 
-`healthz` 预期返回 200 和 `{"status":"ok"}`；`readyz` 在数据库及版本检查通过时返回 200、`stage=P2`，数据库不可用时返回 503。需要覆盖 API 端口时，在 backend 目录执行 `go run ./cmd/api -addr 127.0.0.1:8081`。
+`/healthz` 用于存活检查。`/readyz` 在启动中、停止中或 MySQL 检查失败时返回 503。基础模式就绪时为 `stage=P2`，启用实时模块时为 `stage=P4-likes`，还需分别检查恢复与弹幕状态。覆盖 API 端口可在 backend 执行 `go run ./cmd/api -addr 127.0.0.1:8081`。
 
 ## 启动前端与停止服务
 
@@ -111,13 +111,13 @@ go test ./...
 go build ./cmd/api ./cmd/migrate ./cmd/worker
 ```
 
-修改的 Go 文件先执行 gofmt。前端在 frontend 目录执行 `npm run type-check` 和 `npm run build`。按用户要求，后端 `*_test.go` 与 frontend/tests/ 仅保留本地，不提交或推送；本机有测试文件时另外执行 `npm test`、`go test` 和适用的 `go test -race`。新检出仓库没有这些用例，`no test files` 只能表示未执行测试，不能据此宣布用例通过。集成验证须显式指定隔离的 Kafka、Redis、MySQL，历史报告中的命令依赖当时本地保留的源码。验收场景见[验证计划](verification/plan.md)。
+改动 Go 文件先运行 `gofmt`。在 frontend 执行 `npm run type-check`、`npm run build`，存在匹配的本地用例时执行 `npm test`。Go 和前端测试仅在本地保留，`no test files` 表示没有执行用例。并发和中间件变更按[验证流程](../.agents/skills/testing/SKILL.md)检查，使用独立的 Kafka、Redis 和 MySQL。验收场景见[验证计划](verification/plan.md)。
 
 ## 后续部署阶段
 
 P4 点赞子链路使用 Redis 7.4.7 standalone、Apache Kafka 4.0.0（KRaft 单 Broker/Controller）及 MySQL Worker；P5 接入独立弹幕链路、审核与历史，V8 补弹幕异常持久隔离；点赞 Worker 复用现有异常表。升级使用已有数据时，缺少依据的旧点赞编号进入保护状态，规则见[入口与发送](design/reliability.md#准入与发送)。Worker 只依赖 Kafka 和 MySQL，Redis 故障时仍可持久化。Redis 使用 AOF everysec、noeviction 和持久卷，恢复规则见[可靠性设计](design/reliability.md)。
 
-P7 的 Compose 包含 API、Worker、MySQL、Redis、Kafka 五个服务。前端完成类型检查与构建后由 API 同源托管，Worker 镜像不包含前端；backend/Dockerfile 以仓库根目录为构建上下文。页面回退不能覆盖未知 `/api`、`/ws` 错误。公网 TLS、域名与生产运维不属于本阶段。
+**P7 规划，尚未交付。** 当前 Compose 启动中间件和 Topic 初始化任务，API、Worker、前端分别在宿主运行。后续计划用仓库根目录作为构建上下文，增加后端镜像、API 同源托管和独立 Worker 镜像。页面回退需保留未知 `/api`、`/ws` 的错误响应。下表为规划地址示例，当前可用端口以 [Compose](../deployments/docker/compose.yaml) 和本地配置为准。
 
 | 服务 | 宿主访问示例 | Compose 内部访问 |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ P7 的 Compose 包含 API、Worker、MySQL、Redis、Kafka 五个服务。前端
 
 Kafka 需要分别公布宿主和容器客户端地址，并配置独立 Controller 端口；只映射端口不足以保证元数据返回后的连接。V1 中间件端口默认绑定回环地址，使用独立持久卷。P7 分别验证内外地址和重启数据保留。
 
-后续引入实时任务时，退出先停止新准入、票据和新消费，按预算等待已接受任务，只提交成功事务及连续位移，未确认发布保留 UNKNOWN。默认总退出预算仍为 30 秒；依赖健康不能替代消费者、投影及数据库的业务就绪检查。
+当前 API 与 Worker 均有退出预算，默认各为 30 秒。消费者、投影和数据库的业务就绪状态需分别核对，见[超时与退出](design/architecture.md#超时与退出的实现边界)。
 
 ## 本地点赞链路启动（PowerShell）
 

@@ -1,53 +1,31 @@
 # LiveStream 当前状态
 
-更新于 2026 年 12 月 3 日。后端按业务整理，Worker 批量写库，点赞在发布前固定首次提交的数量。[运行说明](deployment.md) · [源码入口](../backend/ARCHITECTURE.md)
+更新于 2026 年 12 月 17 日。本次更新核对源码和工程文档，业务验证沿用各报告的原始日期。[运行说明](deployment.md) · [源码导航](../backend/ARCHITECTURE.md) · [全部验证记录](README.md#验证记录)
 
 ## 当前进度
 
-| 范围 | 状态 |
+| 范围 | 已有实现与验证入口 |
 | --- | --- |
-| 用户与房间 | 注册登录、JWT、刷新恢复、创建/筛选/详情、结束与重新开播 |
-| 点赞 | 客户端按 500 毫秒形成批次。入口固定同号请求的次数，Worker 批量隔离格式错误及可核实的冲突，实时计数与恢复采用同一原版。房间总数、个人数、前 100 名已核对 |
-| 弹幕 | 独立 Topic、实时组与持久化组；80 条文件词库及 AC；每用户每房间 10 秒/10 次；两个业务消费组的永久坏消息可分别隔离。另有独立最近缓存消费组 |
-| 共享连接与前端 | 同账号只保留一条有效直播连接。Redis 负责归属租约，RoomHub 负责本地替换和在线人数。已接入统计接口、页面展示、退出提示与连接配额 |
-| 直播页面 | 左侧本地图片演示画面，点赞总数在头像旁；右侧上榜单、下聊天；审核拒绝只短提示并移出本地队列，隐藏队列明细和数量；未知结果保留原 ID 与简洁核对入口，手机纵向布局 |
-| 数据版本 | 代码要求 V9，本轮只在隔离库执行已有迁移。11 月 30 日记录的原开发库版本为 V8 |
-| 最近弹幕缓存 | 每场最多缓存 300 条；场次恢复合并、TTL 随机抖动、短期否定缓存、单进程查询限流和预热退避已接入；隔离环境验证及未覆盖项见[报告](verification/reports/recent-danmaku.md) |
-| 接收时间 | V9 增加可空服务端接收时间，新事件采用 V2；旧事件不填充推测值，升级与验证情况见数据设计与报告 |
-| 测试管理 | 现有及新增测试源码保留本地，新检出不包含这些用例 |
-| 超时与退出 | 统一 Redis Context 网络期限；房间和榜单等待可取消；Producer 有界等待及真实排空；HTTP 写出和 WS 接入预算；API/Worker 共享退出期限。实测与剩余边界见[报告](verification/reports/backend-timeouts.md) |
-| Worker 批量写库 | 默认 500 条、50 毫秒或 1 MiB 刷新。重复在批内核对，点赞、弹幕各自在本批事务内保存正常明细和已确认异常。隔离 V9 实际跑过满批、故障、重放与互动开关场景。[报告](verification/reports/worker-batch-persistence.md) |
-| 后端结构 | Worker 按业务持久化，API 的观众消费归入 `distribution`，点赞由 `likes.Service.Submit` 提交，握手、连接生命周期和成员状态分别维护 |
-| 部署与测量 | 中间件 Compose、两个宿主入口；已做真实浏览器及短时负载，应用镜像和长时容量仍待后续 |
-
-## 验证入口
-
-Redis 停机期间 Worker 追平、AOF 保留时继续使用原计数、数据清空后从 3 赞恢复到 7 赞的实测见[恢复报告](verification/reports/like-recovery.md#2026-12-03-后端整合后的-redis-故障复测)。
-
-本轮 [Worker 批量写库报告](verification/reports/worker-batch-persistence.md) 包含各组满 500 条后的首个检查点、同号 3/4 赞的取值、故障期间两端位移、恢复后的明细和 InnoDB 缓冲池实测值。
-
-结构整理的四种开关、重复请求、换窗及退出验证见[结构报告](verification/reports/backend-structure.md)。此前各项超时和退出检查见[超时报告](verification/reports/backend-timeouts.md)。
-
-见[弹幕、AC 和业务隔离报告](verification/reports/danmaku.md)的整理、主干合并、本地启动及直播页面增补。页面改版通过前端本地用例、类型检查和构建；真实 Chrome 核对桌面布局、审核提示、改后发送、点赞及五次原 ID 重试后的核对；手机 390 像素无横向溢出。显示边界和关房画面使用浏览器夹具单独核对，本次未测性能容量。原后端验证保留各自执行范围。
-
-最近缓存检查见[独立验证报告](verification/reports/recent-danmaku.md)；历史报告不作为本轮复测证据。
-
-连接归属和在线人数见 [验证报告](verification/reports/ws-presence.md) 与 [面试问答](interview-ws-presence.md)。
-
-历史依据：[点赞恢复](verification/reports/like-recovery.md)、[精简重构](verification/reports/backend-refactor.md)、[初版点赞](verification/reports/likes-chain.md)、[P1a](verification/reports/p1a.md)、[P1b](verification/reports/p1b.md)、[P2](verification/reports/p2.md)。历史报告不作为本轮复测证据。
+| 用户与房间 | [注册登录、JWT 与刷新恢复](verification/reports/p1b.md)，[创建、筛选、结束及重开](verification/reports/p2.md)。同一房间每次开播分配独立场次 |
+| 连接与页面 | 单 API 按场次统计有效账号，Redis 租约支持同账号换窗。已有[配额与人数展示](verification/reports/ws-presence.md)。直播页使用演示图，支持榜单、聊天和未知结果核对 |
+| 点赞 | 500 毫秒合并点击，首次登记固定数量。实时更新场次总数、个人数与前 100 名。[投影恢复](verification/reports/like-recovery.md)及[榜单回填](verification/reports/like-leaderboard.md)有独立验证 |
+| 弹幕 | [词库审核、限流、实时和持久化隔离](verification/reports/danmaku.md)。独立消费组维护[最近五分钟缓存](verification/reports/recent-danmaku.md)，每场最多 300 条。V2 事件带服务端接收时间 |
+| Worker 和退出 | [两类批量事务](verification/reports/worker-batch-persistence.md)默认 500 条、50 毫秒或 1 MiB 触发，按分区提交连续位移。另有[进程退出](verification/reports/backend-timeouts.md)及[开关组合](verification/reports/backend-structure.md)记录 |
+| 运行环境 | 中间件 Compose、宿主 API 与 Worker。代码要求 V9，历史隔离库已验证，当前开发库版本需运行前核对。已做[短时采样](verification/reports/soak-tool.md)，应用镜像与长时容量仍待验证 |
+| 工程协作 | [AI Coding 交付与验证](ai-coding.md)覆盖共享规则、技能与工具发现。测试源码按约定只保留本地，新检出不包含这些用例 |
 
 ## 待解决问题
 
 | 编号 | 问题与下一步 |
 | --- | --- |
-| TODO-01 | 旧场消息不进入新场已验证；关房在途操作最终完成屏障、旧点赞长期结果查询仍待设计 |
-| TODO-02 | 单 API 人数及连接配额已接入。跨实例共享票据、跨 API 业务广播、全局人数及严格交接时序待多实例阶段 |
-| TODO-03 | 点赞与弹幕已接入异常隔离。自动修复、管理界面、保留期/磁盘阈值自动停写及公网长时负载未交付 |
-| TODO-04 | 弹幕请求身份变化采用五分钟保守保护；无原冻结记录且无 SQL 结果的旧请求可能长期未确认，不提供 Outbox 保证 |
-| TODO-05 | 最近缓存的 Redis 重启、持续故障、并发恢复、浏览器滚动及缓存消费组日志过期仍待验证；整体 Redis 容量与负载仍未测量 |
-| TODO-06 | 原弹幕实时组在 Redis 处理进度大于零、Kafka 尚无首次提交位置时会 BLOCKED，强制结束隔离进程后已复现；需另行设计领先区间去重核验，本轮不改变恢复规则 |
-| TODO-07 | 点赞重建期限耗尽可能残留未启用投影版本；有效版本不受影响，过期版本清理与长时退出尾延迟待后续维护和测量 |
+| TODO-01 | 旧场消息隔离已有验证。关房时在途操作何时全部完成、旧点赞如何长期查询仍待设计 |
+| TODO-02 | 多实例票据共享、跨 API 广播、全局人数及严格交接时序待多实例阶段 |
+| TODO-03 | 异常隔离后的自动修复、管理界面、保留期或磁盘阈值自动停写、公网长时负载尚未交付 |
+| TODO-04 | 弹幕请求身份变化有五分钟保守保护。原冻结记录及 SQL 依据均缺失时，旧请求可能长期未确认。无 Outbox 保证 |
+| TODO-05 | 最近缓存在 Redis 重启、持续故障、并发恢复、浏览器滚动、缓存组日志过期下仍待验证。整体 Redis 容量与负载尚未测量 |
+| TODO-06 | 弹幕实时组在 Redis 有正进度而 Kafka 缺首次提交时曾复现 BLOCKED。领先区间的去重核验仍待设计，见[排查依据](../.agents/notes/lessons-learned/replay.md) |
+| TODO-07 | 点赞重建超时可能残留未启用的投影版本。有效版本不受影响，过期版本清理与长时退出尾延迟待后续维护和测量 |
 
 ## 下一步
 
-原开发库上次核对为 V8，运行当前版本前按 [运行说明](deployment.md) 核对并处理迁移版本。下一步按 [开发计划](development-plan.md) 核对弹幕首次提交恢复边界与最近缓存故障验证；连接容量和热门房间广播以实际测量为依据。
+优先核对 TODO-06 的恢复条件和 TODO-05 的故障场景。按[开发计划](development-plan.md)测量热门房间广播、连接容量和 Redis 负载。性能候选见[审查报告](ai-coding.md#性能与可靠性)。

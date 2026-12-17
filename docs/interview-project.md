@@ -420,7 +420,7 @@ Hertz 接入路由、中间件和统一错误响应，Service 用普通 Go 接�
 - 控制帧
 - 关闭码
 
-**问题来源：** [连接写循环](../backend/internal/realtime/delivery.go#L199) · [前端连接管理](../frontend/src/realtime.ts) · [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) · [Gorilla 并发契约](https://pkg.go.dev/github.com/gorilla/websocket@v1.5.3)
+**问题来源：** [连接写循环](../backend/internal/realtime/delivery.go#L109) · [前端连接管理](../frontend/src/realtime.ts) · [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) · [Gorilla 并发契约](https://pkg.go.dev/github.com/gorilla/websocket@v1.5.3)
 
 **考察目的：** 看能否把协议、库的并发约束和可见业务状态连起来。
 
@@ -462,7 +462,7 @@ HTTP/1.1 握手成功后，客户端和服务端在同一 TCP 连接上交换帧
 - 可运行队列
 - 容量验证
 
-**问题来源：** [连接生命周期](../backend/internal/realtime/manager.go) · [实际写循环](../backend/internal/realtime/delivery.go#L199) · [Go 运行时说明](https://go.dev/src/runtime/HACKING) · [网络轮询实现](https://go.dev/src/runtime/netpoll.go)
+**问题来源：** [连接生命周期](../backend/internal/realtime/manager.go) · [实际写循环](../backend/internal/realtime/delivery.go#L109) · [Go 运行时说明](https://go.dev/src/runtime/HACKING) · [网络轮询实现](https://go.dev/src/runtime/netpoll.go)
 
 **考察目的：** 检验能否从 I/O 等待进一步解释热房间 CPU 瓶颈。
 
@@ -1340,7 +1340,7 @@ Redis 是即时计数和榜单的数据来源。本机有观众时还要把新�
 - WaitGroup
 - 退出顺序
 
-**问题来源：** [连接关闭与等待](../backend/internal/realtime/manager.go#L263) · [场次销毁](../backend/internal/realtime/audience.go#L204) · [分发等待](../backend/internal/realtime/danmaku_delivery.go) · [API 关闭](../backend/cmd/api/main.go)
+**问题来源：** [连接关闭与等待](../backend/internal/realtime/manager.go#L121) · [场次销毁](../backend/internal/realtime/audience.go#L204) · [分发等待](../backend/internal/realtime/danmaku_delivery.go) · [API 关闭](../backend/cmd/api/main.go)
 
 **考察目的：** 从协程的创建者追到退出信号与验证手段。
 
@@ -1976,7 +1976,7 @@ Redis 中一个用户只有一份当前归属，本机替换可直接关闭旧�
 - 幂等隔离
 - 错误分类
 
-**问题来源：** [有限重试](../backend/internal/danmaku/kafka_consumer.go#L118) · [隔离事务](../backend/internal/danmaku/failed_events.go#L55) · [失败表主键](../backend/migrations/000008_create_failed_events.go) · [各组处理入口](../backend/cmd/api/danmaku.go)
+**问题来源：** [有限重试](../backend/internal/danmaku/kafka_consumer.go#L118) · [隔离事务](../backend/internal/danmaku/failed_events.go#L27) · [失败表主键](../backend/migrations/000008_create_failed_events.go) · [各组处理入口](../backend/cmd/api/danmaku.go)
 
 **考察目的：** 检验遇到坏输入时既有前进性又有审计依据。
 
